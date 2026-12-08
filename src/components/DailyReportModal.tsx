@@ -26,6 +26,7 @@ interface DailyReportModalProps {
   records: DeliveryRecord[];
   customLogoSrc?: string;
   initialReportDate?: string;
+  companyName?: string;
 }
 
 /**
@@ -39,7 +40,8 @@ interface DailyReportModalProps {
 export async function generateDirectReportCanvas(
   records: DeliveryRecord[],
   reportDate: string,
-  customLogoSrc?: string
+  customLogoSrc?: string,
+  companyName: string = 'TPL'
 ): Promise<HTMLCanvasElement> {
   const { items, totals } = computeDevelopmentReportSummary(records, reportDate);
 
@@ -151,7 +153,7 @@ export async function generateDirectReportCanvas(
 
   if (customLogoImg) {
     // Draw custom uploaded logo preserving aspect ratio
-    const maxLogoW = 220;
+    const maxLogoW = 200;
     const maxLogoH = 55;
     const aspect = customLogoImg.naturalWidth / (customLogoImg.naturalHeight || 1);
     let drawW = maxLogoW;
@@ -161,8 +163,13 @@ export async function generateDirectReportCanvas(
       drawW = drawH * aspect;
     }
     ctx.drawImage(customLogoImg, rx, ry + (maxLogoH - drawH) / 2, drawW, drawH);
+
+    // Dynamic Company Name alongside custom logo
+    ctx.fillStyle = '#04342c';
+    ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
+    ctx.fillText(companyName || 'TPL', rx + drawW + 16, ry + 34);
   } else {
-    // Placeholder [Company Logo] & [Company Name]
+    // Placeholder [Company Logo] & Dynamic Company Name
     const rw = 124, rh = 46;
     ctx.fillStyle = '#f8fafc';
     ctx.strokeStyle = '#04342c';
@@ -177,7 +184,7 @@ export async function generateDirectReportCanvas(
 
     ctx.fillStyle = '#04342c';
     ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
-    ctx.fillText('[Company Name]', rx + 140, ry + 32);
+    ctx.fillText(companyName || 'TPL', rx + 140, ry + 32);
   }
 
   // Right Header: Exact Heading requested:
@@ -308,6 +315,7 @@ export const DailyReportModal: React.FC<DailyReportModalProps> = ({
   records,
   customLogoSrc,
   initialReportDate,
+  companyName = 'TPL',
 }) => {
   const [reportDate, setReportDate] = useState<string>(
     () => initialReportDate || formatDateToYYYYMMDD(new Date())
@@ -332,7 +340,7 @@ export const DailyReportModal: React.FC<DailyReportModalProps> = ({
 
   // Generate PNG image using direct canvas rendering with full logo
   const generateReportImageBlob = async (): Promise<Blob | null> => {
-    const canvas = await generateDirectReportCanvas(records, reportDate, customLogoSrc);
+    const canvas = await generateDirectReportCanvas(records, reportDate, customLogoSrc, companyName);
     return new Promise(resolve => {
       canvas.toBlob(blob => {
         resolve(blob);
@@ -386,8 +394,8 @@ export const DailyReportModal: React.FC<DailyReportModalProps> = ({
 
       if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({
-          title: `[Company Name] Greige Delivery Status - ${formatDisplayDateOnly(reportDate)}`,
-          text: `[Company Name] Greige Delivery Status for ${formatDisplayDateOnly(reportDate)}`,
+          title: `${companyName || 'TPL'} Greige Delivery Status - ${formatDisplayDateOnly(reportDate)}`,
+          text: `${companyName || 'TPL'} Greige Delivery Status for ${formatDisplayDateOnly(reportDate)}`,
           files: [file],
         });
         setExportSuccess('Report shared successfully.');
@@ -410,7 +418,7 @@ export const DailyReportModal: React.FC<DailyReportModalProps> = ({
         {/* Modal Controls Toolbar */}
         <div className="bg-[#04342c] text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3">
-            <h2 className="text-sm font-bold tracking-wide">[Company Name] Daily Report</h2>
+            <h2 className="text-sm font-bold tracking-wide">{companyName || 'TPL'} Daily Report</h2>
             <div className="flex items-center gap-1.5 bg-white/15 px-2.5 py-1 rounded text-xs border border-white/20">
               <Calendar className="w-3.5 h-3.5 text-emerald-300" />
               <input
@@ -513,18 +521,23 @@ export const DailyReportModal: React.FC<DailyReportModalProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b-2 border-[#04342c] gap-4 relative z-10">
               <div className="flex items-center gap-3">
                 {customLogoSrc ? (
-                  <img
-                    src={customLogoSrc}
-                    alt="Company Logo"
-                    className="h-14 max-w-[220px] object-contain"
-                  />
+                  <div className="flex items-center gap-3">
+                    <img
+                      src={customLogoSrc}
+                      alt="Company Logo"
+                      className="h-14 max-w-[200px] object-contain"
+                    />
+                    <span className="text-xl font-black text-[#04342c] uppercase tracking-wide">
+                      {companyName || 'TPL'}
+                    </span>
+                  </div>
                 ) : (
                   <div className="flex items-center gap-3">
                     <div className="px-3 py-2 border-2 border-dashed border-[#04342c]/40 rounded bg-slate-50 text-slate-600 text-xs font-bold font-mono tracking-wider">
                       [Company Logo]
                     </div>
                     <span className="text-xl font-black text-[#04342c] uppercase tracking-wide">
-                      [Company Name]
+                      {companyName || 'TPL'}
                     </span>
                   </div>
                 )}

@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import { DeliveryRecord } from '../types';
+import { isSampleDelivery } from '../services/receiveValidation';
 import { AlertTriangle, CheckCircle, Clock, AlertCircle, TrendingDown, Eye } from 'lucide-react';
 
 interface ExceptionAlertsProps {
@@ -107,13 +108,13 @@ export const ExceptionAlerts: React.FC<ExceptionAlertsProps> = ({
     });
 
     // 2. Check for Sample Orders awaiting urgent processing
-    const pendingSamples = records.filter(r => r.orderType === 'Sample' && r.status === 'Pending');
+    const pendingSamples = records.filter(r => isSampleDelivery(r) && r.status === 'Pending');
     if (pendingSamples.length > 0) {
       list.push({
         id: 'warn-sample-pending',
         type: 'warning',
         title: `${pendingSamples.length} Sample Development(s) Awaiting Dispatch`,
-        message: `Sample trial lots require rapid customer evaluation turnaround. Currently pending: ${pendingSamples.map(s => s.batch).join(', ')}.`,
+        message: `Sample trial batches require rapid customer evaluation turnaround. Currently pending: ${pendingSamples.map(s => s.batch).join(', ')}.`,
         metricValue: `${pendingSamples.reduce((s, i) => s + i.kgQty, 0).toFixed(1)} KG`,
       });
     }

@@ -1,0 +1,24 @@
+[
+  {
+    "id": "aud-1795510763922-8a28e9",
+    "timestamp": "2026-11-24T08:59:23.922Z",
+    "actor": "editor",
+    "actorRole": "editor",
+    "action": "login_success",
+    "entityType": "auth",
+    "entityId": "u4",
+    "summary": "User editor (editor) logged in",
+    "ip": "127.0.0.1"
+  },
+  {
+    "id": "aud-1795510764108-c3aebf",
+    "timestamp": "2026-11-24T08:59:24.108Z",
+    "actor": "admin",
+    "actorRole": "admin",
+    "action": "login_success",
+    "entityType": "auth",
+    "entityId": "u1",
+    "summary": "User admin (admin) logged in",
+    "ip": "127.0.0.1"
+  }
+]

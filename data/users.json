@@ -1,0 +1,38 @@
+[
+  {
+    "id": "u1",
+    "username": "admin",
+    "role": "admin",
+    "fullName": "System Admin",
+    "passwordHash": "$2b$10$uO9jr/oqX4ACqoeShjaBVuCwBkcWEwR4K0LYvW8yO7lFVsqfQmc9m",
+    "mustChangePassword": false,
+    "lastActive": "2026-11-24T08:59:24.107Z"
+  },
+  {
+    "id": "u2",
+    "username": "kiron",
+    "role": "editor",
+    "fullName": "Kiron (Delivery Desk)",
+    "passwordHash": "$2b$10$As0AeO3qB1FhvGvqSDg.seCE2.2qqUTG9iGPr.Fl.eK0BZnL2SUPm",
+    "mustChangePassword": false,
+    "lastActive": "Never"
+  },
+  {
+    "id": "u3",
+    "username": "monjil",
+    "role": "editor",
+    "fullName": "Monjil (Floor Supervisor)",
+    "passwordHash": "$2b$10$4nw1OK5/3own..Kfiyd/RuvA5Dg8iFMdDWXBv4GwaI7qfn3BV5GUS",
+    "mustChangePassword": false,
+    "lastActive": "Never"
+  },
+  {
+    "id": "u4",
+    "username": "editor",
+    "role": "editor",
+    "fullName": "General Editor",
+    "passwordHash": "$2b$10$sQQ8CKXeHVpruQP/EVKGruzmFdCG/EzdO6hmhqyO0B1PjTsyJ4Qam",
+    "mustChangePassword": false,
+    "lastActive": "2026-11-24T08:59:23.920Z"
+  }
+]

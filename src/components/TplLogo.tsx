@@ -5,6 +5,7 @@ interface TplLogoProps {
   className?: string;
   size?: 'sm' | 'md' | 'lg';
   customSrc?: string; // Optional custom uploaded logo data URL / image
+  companyName?: string; // Custom company or factory name from settings
 }
 
 export const TplLogo: React.FC<TplLogoProps> = ({
@@ -12,6 +13,7 @@ export const TplLogo: React.FC<TplLogoProps> = ({
   className = '',
   size = 'md',
   customSrc,
+  companyName,
 }) => {
   const isWhite = variant === 'white';
 
@@ -27,7 +29,7 @@ export const TplLogo: React.FC<TplLogoProps> = ({
       <div className={`flex items-center gap-2 select-none ${className}`}>
         <img
           src={customSrc}
-          alt="TPL Logo"
+          alt={companyName || 'Company Logo'}
           className={`${heights[size]} w-auto object-contain max-w-[200px]`}
         />
       </div>
@@ -36,35 +38,36 @@ export const TplLogo: React.FC<TplLogoProps> = ({
 
   const primaryColor = isWhite ? '#ffffff' : '#04342c';
   const subtextColor = isWhite ? '#a7f3d0' : '#065f46';
+  const displayCompanyName = companyName?.trim() || 'TPL TEXTILE';
 
   return (
     <div className={`flex items-center gap-2.5 select-none ${className}`}>
-      {/* Placeholder: [Company Logo] */}
+      {/* Brand Mark Icon / Box */}
       <div
-        className={`${heights[size]} px-2.5 rounded-md flex items-center justify-center font-mono font-bold text-[10px] tracking-wider uppercase border border-dashed transition-all`}
+        className={`${heights[size]} px-2.5 rounded-md flex items-center justify-center font-mono font-bold text-[10px] tracking-wider uppercase border transition-all shadow-2xs`}
         style={{
-          backgroundColor: isWhite ? 'rgba(255,255,255,0.12)' : 'rgba(4,52,44,0.06)',
-          borderColor: isWhite ? 'rgba(255,255,255,0.35)' : 'rgba(4,52,44,0.3)',
+          backgroundColor: isWhite ? 'rgba(255,255,255,0.15)' : 'rgba(4,52,44,0.08)',
+          borderColor: isWhite ? 'rgba(255,255,255,0.4)' : 'rgba(4,52,44,0.3)',
           color: primaryColor,
         }}
         title="Custom logo can be uploaded in Admin Menu"
       >
-        [Company Logo]
+        {displayCompanyName.slice(0, 4)}
       </div>
 
-      {/* Placeholder: [Company Name] */}
+      {/* Dynamic Company Name */}
       <div className="flex flex-col justify-center leading-tight">
         <span
           className="font-black text-sm md:text-base tracking-wide font-sans uppercase"
           style={{ color: primaryColor }}
         >
-          [Company Name]
+          {displayCompanyName}
         </span>
         <span
           className="text-[9px] font-semibold tracking-wider uppercase opacity-80"
           style={{ color: subtextColor }}
         >
-          Production Flow Tracker
+          Delivery Management System
         </span>
       </div>
     </div>

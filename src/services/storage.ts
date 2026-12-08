@@ -1,11 +1,96 @@
-import { DeliveryRecord, AppSettings, UserAccount, DeliverySummaryStats, ManpowerActivity } from '../types';
+import {
+  DeliveryRecord,
+  AppSettings,
+  UserAccount,
+  DeliverySummaryStats,
+  ManpowerActivity,
+  ReceiveRecord,
+  UserRole,
+  UploadTransaction,
+  UploadTransactionType,
+} from '../types';
 import { parseSqlDump, normalizeBatchKey } from './sqlParser';
 import { DEMO_RECORDS } from '../constants/demoRecords';
+import { apiFetch, clearAuthToken, persistAuthToken } from './apiClient';
+import { isSampleDelivery } from './receiveValidation';
 
 const STORAGE_KEY_RECORDS = 'tpl_greige_delivery_records_v4';
+const STORAGE_KEY_RECEIVES = 'tpl_greige_receive_records_v1';
+const STORAGE_KEY_UPLOAD_TX = 'tpl_greige_upload_transactions_v1';
 const STORAGE_KEY_SETTINGS = 'tpl_greige_app_settings_v3';
 const STORAGE_KEY_USERS = 'tpl_greige_users_v3';
 const STORAGE_KEY_MANPOWER = 'tpl_greige_manpower_activities_v1';
+
+export interface AuthSessionUser {
+  id: string;
+  username: string;
+  role: UserRole;
+  fullName: string;
+  mustChangePassword?: boolean;
+}
+
+export async function loginOnServer(
+  username: string,
+  password: string
+): Promise<{ success: boolean; user?: AuthSessionUser; error?: string }> {
+  try {
+    const res = await apiFetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && data.user) {
+      if (data.token) persistAuthToken(data.token);
+      return { success: true, user: data.user };
+    }
+    return { success: false, error: data.error || 'Invalid username or password.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Unable to reach authentication server.' };
+  }
+}
+
+export async function fetchCurrentUserFromServer(): Promise<AuthSessionUser | null> {
+  try {
+    const res = await apiFetch('/api/me');
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.authenticated && data.user) {
+      return data.user;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function logoutOnServer(): Promise<void> {
+  try {
+    await apiFetch('/api/logout', { method: 'POST' });
+  } catch {}
+  clearAuthToken();
+}
+
+export async function changePasswordOnServer(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ success: boolean; user?: AuthSessionUser; error?: string }> {
+  try {
+    const res = await apiFetch('/api/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && data.user) {
+      if (data.token) persistAuthToken(data.token);
+      return { success: true, user: data.user };
+    }
+    return { success: false, error: data.error || 'Failed to update password.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating password.' };
+  }
+}
 
 // Helper to format Date to YYYY-MM-DD in local timezone
 export function formatDateToYYYYMMDD(date: Date): string {
@@ -174,8 +259,8 @@ export function computeDevelopmentReportSummary(
     // Cancelled batches do not count in pending or delivered on daily report
     if (r.isCancelled) return;
 
-    // If data added as sample type then in report all sample would be merge in 1 line as "Sample"
-    const dev = r.orderType === 'Sample' ? 'Sample' : (r.development || 'UNSPECIFIED').toUpperCase().trim();
+    // If data added as sample grade/type then in report all sample merges in 1 line as "Sample"
+    const dev = isSampleDelivery(r) ? 'Sample' : (r.development || 'UNSPECIFIED').toUpperCase().trim();
     const recDate = extractRecordDate(r.receivedAt || r.createdAt);
     const delDate = extractRecordDate(r.deliveredAt || '');
 
@@ -261,7 +346,7 @@ export function computeDevelopmentReportSummary(
  */
 export async function fetchDatabaseRecordsFromServer(): Promise<DeliveryRecord[] | null> {
   try {
-    const res = await fetch('/api/records');
+    const res = await apiFetch('/api/records');
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.success && Array.isArray(data.records)) {
@@ -277,24 +362,38 @@ export async function fetchDatabaseRecordsFromServer(): Promise<DeliveryRecord[]
 }
 
 /**
- * Load pristine demo dataset from server
+ * Load pristine demo dataset (deliveries + receives) from server
  */
-export async function loadDemoRecordsFromServer(): Promise<DeliveryRecord[] | null> {
+export async function loadDemoDatasetFromServer(): Promise<{
+  records: DeliveryRecord[];
+  receives?: ReceiveRecord[];
+} | null> {
   try {
-    const res = await fetch('/api/records/load-demo', { method: 'POST' });
+    const res = await apiFetch('/api/records/load-demo', { method: 'POST' });
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.success && Array.isArray(data.records)) {
       try {
         localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(data.records));
+        if (Array.isArray(data.receives)) {
+          localStorage.setItem(STORAGE_KEY_RECEIVES, JSON.stringify(data.receives));
+        }
       } catch (_) {}
-      return data.records;
+      return {
+        records: data.records,
+        receives: Array.isArray(data.receives) ? data.receives : undefined,
+      };
     }
     return null;
   } catch (err) {
-    console.error('Failed to load demo records from server:', err);
+    console.error('Failed to load demo dataset from server:', err);
     return null;
   }
+}
+
+export async function loadDemoRecordsFromServer(): Promise<DeliveryRecord[] | null> {
+  const dataset = await loadDemoDatasetFromServer();
+  return dataset ? dataset.records : null;
 }
 
 /**
@@ -302,14 +401,34 @@ export async function loadDemoRecordsFromServer(): Promise<DeliveryRecord[] | nu
  */
 export async function fetchDatabaseSettingsFromServer(): Promise<AppSettings | null> {
   try {
-    const res = await fetch('/api/settings');
+    const res = await apiFetch('/api/settings');
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.success && data.settings) {
+      const serverSettings: AppSettings = data.settings;
+
+      // Check permanent local backups for logos if server is missing them
+      const backupLogo1 = localStorage.getItem('tpl_permanent_logo1') || undefined;
+      const backupLogo2 = localStorage.getItem('tpl_permanent_logo2') || undefined;
+
+      const mergedSettings: AppSettings = {
+        ...serverSettings,
+        customLogo1: serverSettings.customLogo1 || backupLogo1,
+        customLogo2: serverSettings.customLogo2 || backupLogo2,
+        showStockOnPublic: Boolean(serverSettings.showStockOnPublic),
+      };
+
+      if (mergedSettings.customLogo1) {
+        try { localStorage.setItem('tpl_permanent_logo1', mergedSettings.customLogo1); } catch (_) {}
+      }
+      if (mergedSettings.customLogo2) {
+        try { localStorage.setItem('tpl_permanent_logo2', mergedSettings.customLogo2); } catch (_) {}
+      }
+
       try {
-        localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(data.settings));
+        localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(mergedSettings));
       } catch (_) {}
-      return data.settings;
+      return mergedSettings;
     }
     return null;
   } catch (err) {
@@ -322,7 +441,7 @@ export async function fetchDatabaseSettingsFromServer(): Promise<AppSettings | n
  */
 export async function fetchDatabaseUsersFromServer(): Promise<UserAccount[] | null> {
   try {
-    const res = await fetch('/api/users');
+    const res = await apiFetch('/api/users');
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.success && Array.isArray(data.users) && data.users.length > 0) {
@@ -337,14 +456,12 @@ export async function fetchDatabaseUsersFromServer(): Promise<UserAccount[] | nu
   }
 }
 
-export function saveStoredRecords(records: DeliveryRecord[]): void {
+export function saveStoredRecordsLocalOnly(records: DeliveryRecord[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(records));
   } catch (e) {
     console.warn('localStorage quota reached, saving compact records locally:', e);
     try {
-      // If local storage quota exceeded by image data URLs, save compact records locally
-      // while the full authoritative records are preserved on the server
       const compactRecords = records.map(r => {
         if (r.requisitionImage && r.requisitionImage.length > 50000) {
           const { requisitionImage, ...rest } = r;
@@ -357,10 +474,14 @@ export function saveStoredRecords(records: DeliveryRecord[]): void {
       console.error('Error saving compact records to localStorage:', e2);
     }
   }
+}
+
+export function saveStoredRecords(records: DeliveryRecord[]): void {
+  saveStoredRecordsLocalOnly(records);
 
   // Authoritative sync with server database
   try {
-    fetch('/api/records', {
+    apiFetch('/api/records', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ records }),
@@ -370,12 +491,33 @@ export function saveStoredRecords(records: DeliveryRecord[]): void {
   } catch (_) {}
 }
 
+export async function addDeliveryRecordOnServer(
+  record: DeliveryRecord
+): Promise<{ success: boolean; record?: DeliveryRecord; status?: number; error?: string }> {
+  try {
+    const res = await apiFetch('/api/records/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ record }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(res.ok && data.success),
+      record: data.record,
+      status: res.status,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error saving record' };
+  }
+}
+
 /**
  * Atomic bulk deletion on server database
  */
 export async function bulkDeleteRecordsOnServer(ids: string[]): Promise<DeliveryRecord[] | null> {
   try {
-    const res = await fetch('/api/records/bulk-delete', {
+    const res = await apiFetch('/api/records/bulk-delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
@@ -383,9 +525,7 @@ export async function bulkDeleteRecordsOnServer(ids: string[]): Promise<Delivery
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.success && Array.isArray(data.records)) {
-      try {
-        localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(data.records));
-      } catch (_) {}
+      saveStoredRecordsLocalOnly(data.records);
       return data.records;
     }
     return null;
@@ -396,11 +536,79 @@ export async function bulkDeleteRecordsOnServer(ids: string[]): Promise<Delivery
 }
 
 /**
+ * Atomic update of a single record on server database (status toggle, field edits, version conflict check)
+ */
+export async function updateSingleRecordOnServer(
+  id: string,
+  updates: Partial<DeliveryRecord>,
+  expectedVersion?: number
+): Promise<{ success: boolean; record?: DeliveryRecord; latestRecord?: DeliveryRecord; status?: number; error?: string }> {
+  try {
+    const res = await apiFetch('/api/records/update-single', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, updates, expectedVersion }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(res.ok && data.success),
+      record: data.record,
+      latestRecord: data.latestRecord,
+      status: res.status,
+      error: data.error,
+    };
+  } catch (err: any) {
+    console.error('Failed to update single record on server:', err);
+    return { success: false, error: err?.message || 'Network error updating record' };
+  }
+}
+
+export async function bulkDeliverRecordsOnServer(
+  ids: string[]
+): Promise<{ success: boolean; records?: DeliveryRecord[]; skippedCancelledCount?: number; error?: string }> {
+  try {
+    const res = await apiFetch('/api/records/bulk-deliver', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && Array.isArray(data.records)) {
+      saveStoredRecordsLocalOnly(data.records);
+      return data;
+    }
+    return { success: false, error: data.error || 'Failed to bulk deliver records' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error bulk delivering' };
+  }
+}
+
+export async function bulkUpdateRecordsOnServer(
+  items: { id: string; updates: Partial<DeliveryRecord> }[]
+): Promise<{ success: boolean; records?: DeliveryRecord[]; error?: string }> {
+  try {
+    const res = await apiFetch('/api/records/bulk-update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && Array.isArray(data.records)) {
+      saveStoredRecordsLocalOnly(data.records);
+      return data;
+    }
+    return { success: false, error: data.error || 'Failed to bulk update records' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error bulk updating' };
+  }
+}
+
+/**
  * Atomic reset of database on server
  */
 export async function resetRecordsOnServer(): Promise<boolean> {
   try {
-    const res = await fetch('/api/records/reset', {
+    const res = await apiFetch('/api/records/reset', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     });
@@ -420,48 +628,81 @@ export async function resetRecordsOnServer(): Promise<boolean> {
 }
 
 export function getStoredSettings(): AppSettings {
+  const backupLogo1 = (() => {
+    try { return localStorage.getItem('tpl_permanent_logo1') || undefined; } catch (_) { return undefined; }
+  })();
+  const backupLogo2 = (() => {
+    try { return localStorage.getItem('tpl_permanent_logo2') || undefined; } catch (_) { return undefined; }
+  })();
+
   try {
     const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
     if (!raw) {
       const defaultSettings: AppSettings = {
+        companyName: 'TPL',
         headerTheme: 'noras-green',
         logoPlacement: 'left',
-        publicLogoChoice: 'default',
-        loginLogoChoice: 'default',
-        reportLogoChoice: 'default',
+        customLogo1: backupLogo1,
+        customLogo2: backupLogo2,
+        publicLogoChoice: backupLogo1 ? 'logo1' : 'default',
+        loginLogoChoice: backupLogo1 ? 'logo1' : 'default',
+        reportLogoChoice: backupLogo1 ? 'logo1' : 'default',
+        holidays: {},
+        showStockOnPublic: false,
       };
-      saveStoredSettings(defaultSettings);
+      // Only cache to local storage; NEVER broadcast blank settings to server!
+      try { localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(defaultSettings)); } catch (_) {}
       return defaultSettings;
     }
     const parsed = JSON.parse(raw);
+    const resolvedLogo1 = parsed.customLogo1 || backupLogo1;
+    const resolvedLogo2 = parsed.customLogo2 || backupLogo2;
+
     return {
+      companyName: parsed.companyName || 'TPL',
       headerTheme: parsed.headerTheme || 'noras-green',
       logoPlacement: parsed.logoPlacement || 'left',
-      customLogo1: parsed.customLogo1,
-      customLogo2: parsed.customLogo2,
-      publicLogoChoice: parsed.publicLogoChoice || 'default',
-      loginLogoChoice: parsed.loginLogoChoice || 'default',
-      reportLogoChoice: parsed.reportLogoChoice || 'default',
+      customLogo1: resolvedLogo1,
+      customLogo2: resolvedLogo2,
+      publicLogoChoice: parsed.publicLogoChoice || (resolvedLogo1 ? 'logo1' : 'default'),
+      loginLogoChoice: parsed.loginLogoChoice || (resolvedLogo1 ? 'logo1' : 'default'),
+      reportLogoChoice: parsed.reportLogoChoice || (resolvedLogo1 ? 'logo1' : 'default'),
+      dashboardSectionOrder: parsed.dashboardSectionOrder,
+      holidays: parsed.holidays || {},
+      showStockOnPublic: Boolean(parsed.showStockOnPublic),
     };
   } catch (e) {
     return {
+      companyName: 'TPL',
       headerTheme: 'noras-green',
       logoPlacement: 'left',
-      publicLogoChoice: 'default',
-      loginLogoChoice: 'default',
-      reportLogoChoice: 'default',
+      customLogo1: backupLogo1,
+      customLogo2: backupLogo2,
+      publicLogoChoice: backupLogo1 ? 'logo1' : 'default',
+      loginLogoChoice: backupLogo1 ? 'logo1' : 'default',
+      reportLogoChoice: backupLogo1 ? 'logo1' : 'default',
+      holidays: {},
+      showStockOnPublic: false,
     };
   }
 }
 
 export function saveStoredSettings(settings: AppSettings): void {
+  // Mirror custom logos into isolated permanent localStorage keys
+  if (settings.customLogo1) {
+    try { localStorage.setItem('tpl_permanent_logo1', settings.customLogo1); } catch (_) {}
+  }
+  if (settings.customLogo2) {
+    try { localStorage.setItem('tpl_permanent_logo2', settings.customLogo2); } catch (_) {}
+  }
+
   try {
     localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings));
   } catch (e) {
     console.error('Error saving settings:', e);
   }
   try {
-    fetch('/api/settings', {
+    apiFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ settings }),
@@ -472,29 +713,38 @@ export function saveStoredSettings(settings: AppSettings): void {
 export function getStoredUsers(): UserAccount[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_USERS);
-    if (!raw) {
-      localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(DEFAULT_USERS));
-      return DEFAULT_USERS;
-    }
+    if (!raw) return DEFAULT_USERS;
     return JSON.parse(raw);
   } catch (e) {
     return DEFAULT_USERS;
   }
 }
 
-export function saveStoredUsers(users: UserAccount[]): void {
+export async function saveStoredUsers(users: UserAccount[]): Promise<{ success: boolean; users?: UserAccount[]; error?: string }> {
+  // Never store plaintext passwords in browser storage
+  const strippedLocal = users.map(({ password: _pw, ...rest }) => rest);
   try {
-    localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(users));
+    localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(strippedLocal));
   } catch (e) {
     console.error('Error saving users:', e);
   }
   try {
-    fetch('/api/users', {
+    const res = await apiFetch('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ users }),
-    }).catch(() => {});
-  } catch (_) {}
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && Array.isArray(data.users)) {
+      try {
+        localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(data.users));
+      } catch {}
+      return { success: true, users: data.users };
+    }
+    return { success: false, error: data.error || 'Failed to save users on server' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error saving users' };
+  }
 }
 
 /**
@@ -543,7 +793,7 @@ export function generateInitialManpowerActivities(): ManpowerActivity[] {
  */
 export async function fetchDatabaseManpowerFromServer(): Promise<ManpowerActivity[] | null> {
   try {
-    const res = await fetch('/api/manpower');
+    const res = await apiFetch('/api/manpower');
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.success && Array.isArray(data.activities) && data.activities.length > 0) {
@@ -562,24 +812,14 @@ export function getStoredManpowerActivities(): ManpowerActivity[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_MANPOWER);
     if (!raw) {
-      const initial = generateInitialManpowerActivities();
-      saveStoredManpowerActivities(initial);
-      return initial;
+      return generateInitialManpowerActivities();
     }
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed) && parsed.length > 0) {
-      // Verify format has day-wise fields
       const isDayWise = parsed.some(p => typeof p.permanentManpowerQty === 'number');
-      if (isDayWise) {
-        return parsed;
-      }
-      const initial = generateInitialManpowerActivities();
-      saveStoredManpowerActivities(initial);
-      return initial;
+      if (isDayWise) return parsed;
     }
-    const initial = generateInitialManpowerActivities();
-    saveStoredManpowerActivities(initial);
-    return initial;
+    return generateInitialManpowerActivities();
   } catch (e) {
     return generateInitialManpowerActivities();
   }
@@ -593,7 +833,7 @@ export function saveStoredManpowerActivities(activities: ManpowerActivity[]): vo
   }
 
   try {
-    fetch('/api/manpower', {
+    apiFetch('/api/manpower', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ activities }),
@@ -724,7 +964,7 @@ export async function syncSqlDumpToServer(
   error?: string;
 }> {
   try {
-    const res = await fetch('/api/import-sql', {
+    const res = await apiFetch('/api/import-sql', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sqlText }),
@@ -848,4 +1088,463 @@ export function mergeOrUpdateRecords(
 
   const merged = Array.from(resultMap.values());
   return { merged, addedCount, updatedCount };
+}
+
+// ============================================================================
+// RECEIVING STORAGE & SERVER SYNC HELPERS
+// ============================================================================
+
+function persistReceivesToLocalStorage(receives: ReceiveRecord[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_RECEIVES, JSON.stringify(receives));
+  } catch (e) {
+    console.warn('localStorage quota reached while saving receives, trimming remarks:', e);
+    try {
+      const compact = receives.map(r => {
+        if (r.remarks && r.remarks.length > 200) {
+          return { ...r, remarks: r.remarks.slice(0, 200) };
+        }
+        return r;
+      });
+      localStorage.setItem(STORAGE_KEY_RECEIVES, JSON.stringify(compact));
+    } catch (e2) {
+      console.error('Error saving compact receives to localStorage:', e2);
+    }
+  }
+}
+
+export function saveStoredReceivesLocalOnly(receives: ReceiveRecord[]): void {
+  persistReceivesToLocalStorage(receives);
+}
+
+export function getStoredReceives(): ReceiveRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_RECEIVES);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    console.error('Error loading receives:', e);
+    return [];
+  }
+}
+
+export function saveStoredReceives(receives: ReceiveRecord[]): void {
+  persistReceivesToLocalStorage(receives);
+  try {
+    apiFetch('/api/receives', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receives }),
+    }).catch(err => {
+      console.warn('Could not sync receives to server:', err);
+    });
+  } catch (_) {}
+}
+
+export async function fetchDatabaseReceivesFromServer(): Promise<ReceiveRecord[] | null> {
+  try {
+    const res = await apiFetch('/api/receives');
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.success && Array.isArray(data.receives)) {
+      persistReceivesToLocalStorage(data.receives);
+      return data.receives;
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function addReceiveOnServer(
+  receive: Partial<ReceiveRecord>
+): Promise<{ success: boolean; receive?: ReceiveRecord; receives?: ReceiveRecord[]; warning?: string; error?: string }> {
+  try {
+    const res = await apiFetch('/api/receives/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receive }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      if (Array.isArray(data.receives)) {
+        persistReceivesToLocalStorage(data.receives);
+      }
+      return data;
+    }
+    return { success: false, error: data.error || 'Failed to add receive record' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error adding receive' };
+  }
+}
+
+export async function updateSingleReceiveOnServer(
+  id: string,
+  updates: Partial<ReceiveRecord>,
+  expectedVersion?: number
+): Promise<{ success: boolean; receive?: ReceiveRecord; latestRecord?: ReceiveRecord; status?: number; error?: string }> {
+  try {
+    const res = await apiFetch('/api/receives/update-single', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, updates, expectedVersion }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(res.ok && data.success),
+      receive: data.receive,
+      latestRecord: data.latestRecord,
+      status: res.status,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating receive' };
+  }
+}
+
+export async function bulkDeleteReceivesOnServer(ids: string[]): Promise<ReceiveRecord[] | null> {
+  try {
+    const res = await apiFetch('/api/receives/bulk-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.success && Array.isArray(data.receives)) {
+      persistReceivesToLocalStorage(data.receives);
+      return data.receives;
+    }
+    return null;
+  } catch (err) {
+    console.error('Failed to bulk delete receives on server:', err);
+    return null;
+  }
+}
+
+export async function bulkUpdateReceivesOnServer(
+  ids: string[],
+  updates: Partial<ReceiveRecord>
+): Promise<{ success: boolean; receives?: ReceiveRecord[]; updatedCount?: number; error?: string }> {
+  try {
+    const res = await apiFetch('/api/receives/bulk-update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids, updates }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && Array.isArray(data.receives)) {
+      persistReceivesToLocalStorage(data.receives);
+      return data;
+    }
+    return { success: false, error: data.error || 'Failed to bulk update receives' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error bulk updating receives' };
+  }
+}
+
+export function getStoredUploadTransactions(): UploadTransaction[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_UPLOAD_TX);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveStoredUploadTransactionsLocalOnly(transactions: UploadTransaction[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_UPLOAD_TX, JSON.stringify(transactions));
+  } catch (e) {
+    console.warn('Error saving upload transactions to localStorage:', e);
+  }
+}
+
+export async function fetchUploadTransactionsFromServer(): Promise<UploadTransaction[] | null> {
+  try {
+    const res = await apiFetch('/api/receives/upload-transactions');
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.success && Array.isArray(data.transactions)) {
+      saveStoredUploadTransactionsLocalOnly(data.transactions);
+      return data.transactions;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface BulkUploadStockRequest {
+  rows: unknown[];
+  deliveryIssues?: unknown[];
+  fileName?: string;
+  uploadType?: UploadTransactionType;
+  sourceRowCount?: number;
+  autoLinkMatchedDeliveries?: boolean;
+  syncDeliveryDatesFromMatched?: boolean;
+  notes?: string;
+}
+
+export interface BulkUploadStockResponse {
+  success: boolean;
+  addedCount?: number;
+  mergedCount?: number;
+  rejectedCount?: number;
+  rejected?: { rowIndex: number; batch: string; reason: string }[];
+  autoLinkedCount?: number;
+  autoLinkedKg?: number;
+  createdDeliveriesCount?: number;
+  updatedDeliveriesCount?: number;
+  matchedBatches?: string[];
+  receives?: ReceiveRecord[];
+  records?: DeliveryRecord[];
+  transaction?: UploadTransaction;
+  transactions?: UploadTransaction[];
+  error?: string;
+}
+
+export async function bulkUploadStockOnServer(
+  payload: BulkUploadStockRequest
+): Promise<BulkUploadStockResponse> {
+  try {
+    const endpoint =
+      payload.uploadType === 'opening-stock'
+        ? '/api/receives/import-opening-stock'
+        : '/api/receives/bulk-upload';
+    const res = await apiFetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      if (Array.isArray(data.receives)) {
+        persistReceivesToLocalStorage(data.receives);
+      }
+      if (Array.isArray(data.records)) {
+        saveStoredRecordsLocalOnly(data.records);
+      }
+      if (Array.isArray(data.transactions)) {
+        saveStoredUploadTransactionsLocalOnly(data.transactions);
+      }
+      return data;
+    }
+    return { success: false, error: data.error || 'Failed to upload stock rows' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error uploading stock rows' };
+  }
+}
+
+export async function importOpeningStockOnServer(rows: unknown[]): Promise<BulkUploadStockResponse> {
+  return bulkUploadStockOnServer({
+    rows,
+    uploadType: 'opening-stock',
+    autoLinkMatchedDeliveries: true,
+    syncDeliveryDatesFromMatched: true,
+  });
+}
+
+export interface PublicStockSummary {
+  enabled: boolean;
+  asOfDate?: string;
+  closingKg?: number;
+  rolls?: number;
+  batches?: number;
+}
+
+export async function fetchPublicStockSummaryFromServer(): Promise<PublicStockSummary | null> {
+  try {
+    const res = await fetch('/api/stock/public-summary');
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.success) {
+      return {
+        enabled: Boolean(data.enabled),
+        asOfDate: data.asOfDate,
+        closingKg: typeof data.closingKg === 'number' ? data.closingKg : undefined,
+        rolls: typeof data.rolls === 'number' ? data.rolls : undefined,
+        batches: typeof data.batches === 'number' ? data.batches : undefined,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resetReceivesOnServer(): Promise<boolean> {
+  try {
+    const res = await apiFetch('/api/receives/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (data && data.success) {
+      persistReceivesToLocalStorage([]);
+      return true;
+    }
+    return false;
+  } catch (err) {
+    console.error('Failed to reset receives on server:', err);
+    return false;
+  }
+}
+
+// ============================================================================
+// ADMIN AUDIT LOG & BACKUP / RESTORE API HELPERS
+// ============================================================================
+
+export interface AuditEventRecord {
+  id: string;
+  timestamp: string;
+  actor: string;
+  actorRole: 'admin' | 'editor' | 'public';
+  action: string;
+  entityType: 'delivery' | 'receive' | 'settings' | 'users' | 'manpower' | 'auth' | 'backup';
+  entityId?: string;
+  summary: string;
+  ip?: string;
+}
+
+export interface BackupSnapshotInfo {
+  date: string;
+  files: string[];
+  totalBytes: number;
+}
+
+export async function fetchAuditLogFromServer(filters?: {
+  entityType?: string;
+  actor?: string;
+  startDate?: string;
+  endDate?: string;
+  q?: string;
+  limit?: number;
+}): Promise<{ success: boolean; events?: AuditEventRecord[]; error?: string }> {
+  try {
+    const params = new URLSearchParams();
+    if (filters?.entityType && filters.entityType !== 'all') params.set('entityType', filters.entityType);
+    if (filters?.actor?.trim()) params.set('actor', filters.actor.trim());
+    if (filters?.startDate) params.set('startDate', filters.startDate);
+    if (filters?.endDate) params.set('endDate', filters.endDate);
+    if (filters?.q?.trim()) params.set('q', filters.q.trim());
+    if (filters?.limit) params.set('limit', String(filters.limit));
+
+    const qs = params.toString();
+    const res = await apiFetch(`/api/audit${qs ? `?${qs}` : ''}`);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && Array.isArray(data.events)) {
+      return { success: true, events: data.events };
+    }
+    return { success: false, error: data.error || 'Failed to load audit log.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error loading audit log.' };
+  }
+}
+
+export async function fetchBackupsListFromServer(): Promise<{
+  success: boolean;
+  backups?: BackupSnapshotInfo[];
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch('/api/backups');
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && Array.isArray(data.backups)) {
+      return { success: true, backups: data.backups };
+    }
+    return { success: false, error: data.error || 'Failed to list server backups.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error loading backups.' };
+  }
+}
+
+export async function createBackupSnapshotOnServer(): Promise<{
+  success: boolean;
+  date?: string;
+  backups?: BackupSnapshotInfo[];
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch('/api/backups/create', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return {
+        success: true,
+        date: data.date,
+        backups: Array.isArray(data.backups) ? data.backups : undefined,
+      };
+    }
+    return { success: false, error: data.error || 'Failed to create snapshot.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error creating snapshot.' };
+  }
+}
+
+export async function downloadBackupZipFromServer(): Promise<{ success: boolean; error?: string }> {
+  try {
+    const res = await apiFetch('/api/backups/download');
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      return { success: false, error: data.error || 'Failed to download backup ZIP.' };
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tpl-backup-${formatDateToYYYYMMDD(new Date())}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error downloading backup ZIP.' };
+  }
+}
+
+export async function restoreBackupFromDateOnServer(date: string): Promise<{
+  success: boolean;
+  restoredFiles?: string[];
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch('/api/backups/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return { success: true, restoredFiles: data.restoredFiles || [] };
+    }
+    return { success: false, error: data.error || 'Failed to restore snapshot.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error restoring snapshot.' };
+  }
+}
+
+export async function restoreBackupFromZipBase64OnServer(zipBase64: string): Promise<{
+  success: boolean;
+  restoredFiles?: string[];
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch('/api/backups/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ zipBase64 }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return { success: true, restoredFiles: data.restoredFiles || [] };
+    }
+    return { success: false, error: data.error || 'Failed to restore from ZIP archive.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error restoring ZIP backup.' };
+  }
 }

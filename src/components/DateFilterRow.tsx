@@ -1,6 +1,13 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { DateFilter, DeliveryRecord } from '../types';
+import { createPortal } from 'react-dom';
+import { DateFilter, DeliveryRecord, ReceiveGrade } from '../types';
 import { getDefault7DayRange, formatDateToYYYYMMDD } from '../services/storage';
+import {
+  getDeliveryGradeLabel,
+  isSampleDelivery,
+  RECEIVE_GRADES,
+  resolveDeliveryGrade,
+} from '../services/receiveValidation';
 import {
   Calendar,
   RotateCcw,
@@ -41,18 +48,56 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
 }) => {
   const [searchInput, setSearchInput] = useState(searchQuery || developmentFilter || '');
   const [isSearchDropdownOpen, setIsSearchDropdownOpen] = useState(false);
-  const [activeCategoryTab, setActiveCategoryTab] = useState<'all' | 'dev' | 'batch' | 'customer'>('all');
+  const [activeCategoryTab, setActiveCategoryTab] = useState<'all' | 'grade' | 'dev' | 'batch' | 'customer'>('all');
+  const [dropdownCoords, setDropdownCoords] = useState<{ top: number; left: number; width: number } | null>(null);
   const searchDropdownRef = useRef<HTMLDivElement>(null);
+  const dropdownMenuRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   // Sync searchInput when searchQuery or developmentFilter changes externally
   useEffect(() => {
     setSearchInput(searchQuery || developmentFilter || '');
   }, [searchQuery, developmentFilter]);
 
-  // Close search dropdown on outside click
+  // Dynamically position dropdown relative to viewport to avoid container clipping
+  const updateDropdownCoords = () => {
+    if (searchDropdownRef.current) {
+      const rect = searchDropdownRef.current.getBoundingClientRect();
+      const width = Math.min(420, Math.max(320, window.innerWidth - 24));
+      let left = rect.left;
+      if (left + width > window.innerWidth - 12) {
+        left = Math.max(12, window.innerWidth - width - 12);
+      }
+      setDropdownCoords({
+        top: rect.bottom + 6,
+        left,
+        width,
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (isSearchDropdownOpen) {
+      updateDropdownCoords();
+      window.addEventListener('resize', updateDropdownCoords);
+      window.addEventListener('scroll', updateDropdownCoords, true);
+      return () => {
+        window.removeEventListener('resize', updateDropdownCoords);
+        window.removeEventListener('scroll', updateDropdownCoords, true);
+      };
+    }
+  }, [isSearchDropdownOpen]);
+
+  // Close search dropdown on outside click (supporting portal container)
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (searchDropdownRef.current && !searchDropdownRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        searchDropdownRef.current &&
+        !searchDropdownRef.current.contains(target) &&
+        dropdownMenuRef.current &&
+        !dropdownMenuRef.current.contains(target)
+      ) {
         setIsSearchDropdownOpen(false);
       }
     };
@@ -153,13 +198,13 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
     });
   };
 
-  // Computed lists of distinct Developments, Batches, and Customers
-  const { devList, batchList, customerList } = useMemo(() => {
+  // Computed lists of distinct Grades, Developments, Batches, and Customers
+  const { gradeList, devList, batchList, customerList } = useMemo(() => {
+    const gradeMap = new Map<ReceiveGrade, number>();
     const devMap = new Map<string, number>();
     const batchMap = new Map<string, DeliveryRecord>();
     const customerMap = new Map<string, number>();
 
-    // Add developments from availableDevelopments prop
     availableDevelopments.forEach(d => {
       const dev = d.trim().toUpperCase();
       if (dev && !devMap.has(dev)) {
@@ -168,7 +213,12 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
     });
 
     records.forEach(r => {
-      if (r.development && r.development.trim()) {
+      const g = resolveDeliveryGrade(r);
+      gradeMap.set(g, (gradeMap.get(g) || 0) + 1);
+
+      if (isSampleDelivery(r)) {
+        devMap.set('Sample', (devMap.get('Sample') || 0) + 1);
+      } else if (r.development && r.development.trim()) {
         const d = r.development.trim().toUpperCase();
         devMap.set(d, (devMap.get(d) || 0) + 1);
       }
@@ -184,7 +234,14 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
       }
     });
 
+    const orderedGrades = RECEIVE_GRADES.filter(g => (gradeMap.get(g) || 0) > 0).map(g => ({
+      grade: g,
+      label: getDeliveryGradeLabel(g),
+      count: gradeMap.get(g) || 0,
+    }));
+
     return {
+      gradeList: orderedGrades,
       devList: Array.from(devMap.entries()).map(([name, count]) => ({ name, count })),
       batchList: Array.from(batchMap.values()),
       customerList: Array.from(customerMap.entries()).map(([name, count]) => ({ name, count })),
@@ -192,6 +249,13 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
   }, [records, availableDevelopments]);
 
   const query = searchInput.trim().toLowerCase();
+
+  const matchingGrades = useMemo(() => {
+    if (!query) return gradeList;
+    return gradeList.filter(
+      g => g.grade.toLowerCase().includes(query) || g.label.toLowerCase().includes(query)
+    );
+  }, [gradeList, query]);
 
   const matchingDevs = useMemo(() => {
     if (!query) return devList.slice(0, 8);
@@ -201,12 +265,26 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
   const matchingBatches = useMemo(() => {
     if (!query) return batchList.slice(0, 8);
     return batchList
-      .filter(
-        b =>
+      .filter(b => {
+        const g = resolveDeliveryGrade(b);
+        const gLabel = getDeliveryGradeLabel(g).toLowerCase();
+        const linkMatch = Array.isArray(b.linkedReceives)
+          ? b.linkedReceives.some(
+              l =>
+                (l.knittingPo || '').toLowerCase().includes(query) ||
+                (l.yarnLot || '').toLowerCase().includes(query) ||
+                (l.batch || '').toLowerCase().includes(query)
+            )
+          : false;
+        return (
           b.batch.toLowerCase().includes(query) ||
           (b.development && b.development.toLowerCase().includes(query)) ||
-          (b.customerName && b.customerName.toLowerCase().includes(query))
-      )
+          (b.customerName && b.customerName.toLowerCase().includes(query)) ||
+          g.toLowerCase() === query ||
+          gLabel.includes(query) ||
+          linkMatch
+        );
+      })
       .slice(0, 12);
   }, [batchList, query]);
 
@@ -215,7 +293,28 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
     return customerList.filter(c => c.name.toLowerCase().includes(query)).slice(0, 12);
   }, [customerList, query]);
 
-  const totalMatches = matchingDevs.length + matchingBatches.length + matchingCustomers.length;
+  const totalMatches =
+    matchingGrades.length + matchingDevs.length + matchingBatches.length + matchingCustomers.length;
+
+  // Compute which preset matches active filter
+  const todayStr = useMemo(() => formatDateToYYYYMMDD(new Date()), []);
+  const range7D = useMemo(() => getDefault7DayRange(), []);
+  const range14D = useMemo(() => {
+    const today = new Date();
+    const d14 = new Date(today);
+    d14.setDate(today.getDate() - 13);
+    return { startDate: formatDateToYYYYMMDD(d14), endDate: formatDateToYYYYMMDD(today) };
+  }, []);
+  const rangeMonth = useMemo(() => {
+    const today = new Date();
+    const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
+    return { startDate: formatDateToYYYYMMDD(firstDay), endDate: formatDateToYYYYMMDD(today) };
+  }, []);
+
+  const isTodayActive = filter.isFiltered && filter.startDate === todayStr && filter.endDate === todayStr;
+  const is7DActive = filter.isFiltered && filter.startDate === range7D.startDate && filter.endDate === range7D.endDate;
+  const is14DActive = filter.isFiltered && filter.startDate === range14D.startDate && filter.endDate === range14D.endDate;
+  const isMonthActive = filter.isFiltered && filter.startDate === rangeMonth.startDate && filter.endDate === rangeMonth.endDate;
 
   return (
     <div
@@ -254,28 +353,44 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
             <button
               type="button"
               onClick={handleToday}
-              className="text-[11px] px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 text-[#04342c] border border-emerald-200 transition-colors font-bold cursor-pointer"
+              className={`text-[11px] px-2 py-1 rounded transition-colors font-bold cursor-pointer ${
+                isTodayActive
+                  ? 'bg-[#04342c] text-white shadow-2xs'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
             >
               Today
             </button>
             <button
               type="button"
               onClick={handleLast7Days}
-              className="text-[11px] px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors font-medium cursor-pointer"
+              className={`text-[11px] px-2 py-1 rounded transition-colors font-bold cursor-pointer ${
+                is7DActive
+                  ? 'bg-[#04342c] text-white shadow-2xs'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
             >
               7D
             </button>
             <button
               type="button"
               onClick={handleLast14Days}
-              className="text-[11px] px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors font-medium cursor-pointer"
+              className={`text-[11px] px-2 py-1 rounded transition-colors font-bold cursor-pointer ${
+                is14DActive
+                  ? 'bg-[#04342c] text-white shadow-2xs'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
             >
               14D
             </button>
             <button
               type="button"
               onClick={handleThisMonth}
-              className="text-[11px] px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors font-medium cursor-pointer"
+              className={`text-[11px] px-2 py-1 rounded transition-colors font-bold cursor-pointer ${
+                isMonthActive
+                  ? 'bg-[#04342c] text-white shadow-2xs'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
             >
               Month
             </button>
@@ -287,13 +402,23 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
           ref={searchDropdownRef}
           className="relative flex items-center gap-1.5 border-l border-slate-200 pl-2 shrink-0"
         >
-          <span className="flex items-center gap-1 text-[11px] font-bold text-slate-700 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              inputRef.current?.focus();
+              onSearchQueryChange?.(searchInput);
+              setIsSearchDropdownOpen(prev => !prev);
+            }}
+            className="flex items-center gap-1 text-[11px] font-bold text-slate-700 shrink-0 hover:text-[#04342c] cursor-pointer"
+            title="Click to apply search or open suggestions"
+          >
             <Search className="w-3.5 h-3.5 text-[#04342c] shrink-0" />
             <span className="hidden sm:inline">Search:</span>
-          </span>
+          </button>
 
           <div className="relative flex items-center">
             <input
+              ref={inputRef}
               type="text"
               value={searchInput}
               onChange={e => {
@@ -311,9 +436,9 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
                   setIsSearchDropdownOpen(false);
                 }
               }}
-              placeholder="Dev, Batch, Customer..."
+              placeholder="Grade, Dev, Batch, Customer..."
               className="text-xs px-2.5 py-1 pr-6 rounded border border-slate-300 focus:outline-hidden focus:ring-1 focus:ring-[#04342c] bg-slate-50/50 text-slate-800 font-medium w-36 sm:w-48 md:w-56"
-              title="Search Development, Batch, or Customer"
+              title="Search Grade (A-D, Sample), Development, Batch, Customer, or Knitting PO"
             />
             {searchInput ? (
               <button
@@ -330,15 +455,33 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
                 <XCircle className="w-3.5 h-3.5" />
               </button>
             ) : (
-              <ChevronDown
-                className="w-3 h-3 absolute right-1.5 text-slate-400 cursor-pointer pointer-events-none"
-              />
+              <button
+                type="button"
+                onClick={() => {
+                  inputRef.current?.focus();
+                  setIsSearchDropdownOpen(prev => !prev);
+                }}
+                className="absolute right-1.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                title="Open suggestions"
+              >
+                <ChevronDown className="w-3 h-3" />
+              </button>
             )}
           </div>
 
-          {/* Interactive Multi-Entity Dropdown Popup */}
-          {isSearchDropdownOpen && (
-            <div className="absolute top-full right-0 sm:left-0 sm:right-auto mt-1 w-80 sm:w-96 max-h-80 bg-white border border-slate-200 rounded-lg shadow-2xl z-50 text-xs flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-100">
+          {/* Interactive Multi-Entity Dropdown Popup rendered via Portal to avoid container clipping */}
+          {isSearchDropdownOpen && dropdownCoords && createPortal(
+            <div
+              ref={dropdownMenuRef}
+              style={{
+                position: 'fixed',
+                top: `${dropdownCoords.top}px`,
+                left: `${dropdownCoords.left}px`,
+                width: `${dropdownCoords.width}px`,
+                zIndex: 9999,
+              }}
+              className="max-h-80 bg-white border border-slate-200 rounded-lg shadow-2xl text-xs flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-100"
+            >
               {/* Category Filter Tabs */}
               <div className="p-1.5 bg-slate-50 border-b border-slate-200 flex items-center gap-1 shrink-0 overflow-x-auto no-scrollbar">
                 <button
@@ -351,6 +494,18 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
                   }`}
                 >
                   All ({totalMatches})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveCategoryTab('grade')}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-bold cursor-pointer transition-colors ${
+                    activeCategoryTab === 'grade'
+                      ? 'bg-[#04342c] text-white shadow-xs'
+                      : 'text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  <Tag className="w-3 h-3" />
+                  <span>Grade ({matchingGrades.length})</span>
                 </button>
                 <button
                   type="button"
@@ -392,6 +547,38 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
 
               {/* Scrollable Results List */}
               <div className="overflow-y-auto divide-y divide-slate-100 flex-1 max-h-60">
+                {/* 0. Grades */}
+                {(activeCategoryTab === 'all' || activeCategoryTab === 'grade') && matchingGrades.length > 0 && (
+                  <div>
+                    <div className="px-2.5 py-1 bg-slate-50/80 text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                      <Tag className="w-3 h-3 text-purple-700" />
+                      <span>Grades ({matchingGrades.length})</span>
+                    </div>
+                    {matchingGrades.map(g => (
+                      <div
+                        key={`grade-${g.grade}`}
+                        onClick={() => {
+                          setSearchInput(g.label);
+                          onDevelopmentFilterChange?.('');
+                          onSearchQueryChange?.(g.label);
+                          setIsSearchDropdownOpen(false);
+                        }}
+                        className="px-3 py-1.5 cursor-pointer hover:bg-purple-50/60 transition-colors flex items-center justify-between group"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-900 font-mono text-[9px] font-bold">
+                            GRADE
+                          </span>
+                          <span className="font-bold text-slate-800 text-xs">{g.label}</span>
+                        </div>
+                        <span className="text-[10px] text-slate-400 group-hover:text-purple-700">
+                          {g.count} {g.count === 1 ? 'batch' : 'batches'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* 1. Developments */}
                 {(activeCategoryTab === 'all' || activeCategoryTab === 'dev') && matchingDevs.length > 0 && (
                   <div>
@@ -423,7 +610,7 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
                           <div className="flex items-center gap-1.5">
                             {d.count > 0 && (
                               <span className="text-[10px] text-slate-400 group-hover:text-emerald-700">
-                                {d.count} lots
+                                {d.count} {d.count === 1 ? 'batch' : 'batches'}
                               </span>
                             )}
                             {isSelected && <Check className="w-3.5 h-3.5 text-[#04342c]" />}
@@ -453,7 +640,7 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-mono text-[9px] font-bold">
-                            LOT
+                            BATCH
                           </span>
                           <div className="min-w-0">
                             <div className="font-bold text-slate-800 font-mono text-xs truncate">
@@ -461,11 +648,17 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
                             </div>
                             <div className="text-[10px] text-slate-500 truncate flex items-center gap-1">
                               <span>{b.development}</span>
+                              <span className="text-slate-400">· Gr {resolveDeliveryGrade(b)}</span>
                               {b.customerName && (
                                 <>
                                   <span>•</span>
                                   <span className="text-slate-400 truncate max-w-[100px]">{b.customerName}</span>
                                 </>
+                              )}
+                              {b.linkedReceives && b.linkedReceives.length > 0 && (
+                                <span className="text-emerald-700 font-mono">
+                                  · PO:{b.linkedReceives[0].knittingPo}
+                                </span>
                               )}
                             </div>
                           </div>
@@ -551,7 +744,8 @@ export const DateFilterRow: React.FC<DateFilterRowProps> = ({
                   </button>
                 )}
               </div>
-            </div>
+            </div>,
+            document.body
           )}
         </div>
 

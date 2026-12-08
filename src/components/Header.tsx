@@ -9,10 +9,10 @@ interface HeaderProps {
   headerTheme: HeaderTheme;
   logoPlacement?: LogoPlacement;
   customLogoSrc?: string;
+  companyName?: string;
   onOpenLogin: () => void;
   onLogout: () => void;
   onOpenAdminPanel?: () => void;
-  onOpenManpower?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -20,10 +20,10 @@ export const Header: React.FC<HeaderProps> = ({
   headerTheme,
   logoPlacement = 'left',
   customLogoSrc,
+  companyName,
   onOpenLogin,
   onLogout,
   onOpenAdminPanel,
-  onOpenManpower,
 }) => {
   const isNorasGreen = headerTheme === 'noras-green';
 
@@ -39,12 +39,13 @@ export const Header: React.FC<HeaderProps> = ({
       }}
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between">
-        {/* TPL Logo with placement */}
+        {/* Company Logo and Dynamic Name */}
         <div className={`flex items-center ${logoPlacement === 'center' ? 'flex-1 justify-center sm:justify-start' : ''}`}>
           <TplLogo
             variant={isNorasGreen ? 'white' : 'dark'}
             size="md"
             customSrc={customLogoSrc}
+            companyName={companyName}
           />
         </div>
 
@@ -68,21 +69,7 @@ export const Header: React.FC<HeaderProps> = ({
                 <span className="capitalize">{currentRole}</span>
               </div>
 
-              {/* Manpower Quick Button (Admin Only) */}
-              {currentRole === 'admin' && onOpenManpower && (
-                <button
-                  onClick={onOpenManpower}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-all cursor-pointer ${
-                    isNorasGreen
-                      ? 'bg-emerald-700 hover:bg-emerald-600 text-white shadow-xs'
-                      : 'bg-emerald-50 hover:bg-emerald-100 text-[#04342c] border border-emerald-200'
-                  }`}
-                  title="Daily Work Activities & Manpower Management"
-                >
-                  <Users className="w-3.5 h-3.5 text-emerald-300" />
-                  <span>Manpower</span>
-                </button>
-              )}
+
 
               {/* Admin Menu Special Access Button (Admin Only) */}
               {currentRole === 'admin' && onOpenAdminPanel && (

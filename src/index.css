@@ -1,1 +1,122 @@
 @import "tailwindcss";
+
+@keyframes chartGrowY {
+  0% {
+    transform: scaleY(0.06);
+    opacity: 0.45;
+  }
+  100% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes chartGrowX {
+  0% {
+    transform: scaleX(0.06);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+@keyframes pieGrowIn {
+  0% {
+    transform: scale(0.76);
+    opacity: 0.35;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes liveShineSweep {
+  0% {
+    transform: translateX(-130%) skewX(-18deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translateX(240%) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+.chart-grow-y {
+  transform-origin: bottom center;
+  animation: chartGrowY 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chart-grow-x {
+  transform-origin: left center;
+  animation: chartGrowX 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pie-grow-in {
+  transform-origin: 200px 105px;
+  animation: pieGrowIn 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.live-shine-surface {
+  position: relative;
+  overflow: hidden;
+}
+
+.live-shine-active {
+  position: relative;
+  overflow: hidden;
+}
+
+.live-shine-active::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(16, 185, 129, 0.24) 45%,
+    rgba(255, 255, 255, 0.65) 55%,
+    transparent 100%
+  );
+  animation: liveShineSweep 980ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  z-index: 30;
+}
+
+.live-shine-dark {
+  position: relative;
+  overflow: hidden;
+}
+
+.live-shine-dark::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(52, 211, 153, 0.26) 45%,
+    rgba(255, 255, 255, 0.32) 55%,
+    transparent 100%
+  );
+  animation: liveShineSweep 980ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  z-index: 30;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chart-grow-y,
+  .chart-grow-x,
+  .pie-grow-in,
+  .live-shine-active::after,
+  .live-shine-dark::after {
+    animation: none !important;
+  }
+}

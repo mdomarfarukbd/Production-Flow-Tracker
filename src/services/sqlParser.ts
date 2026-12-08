@@ -569,12 +569,17 @@ export function parseSqlDump(
             orderType = 'Bulk';
           }
 
+          if (orderType === 'Sample' && (!customerName || !customerName.trim() || customerName === 'Other customer')) {
+            customerName = 'R&D Sample';
+          }
+
           const normKey = normalizeBatchKey(trimmedBatch);
           if (normKey) {
             parsedMap.set(normKey, {
               id: `sql-import-${Date.now()}-${parsedMap.size}`,
               sl: customSL || currentSL++,
               orderType,
+              grade: orderType === 'Sample' ? 'Sample' : 'A',
               development: (development || 'FABRIC-DEV').toUpperCase().trim(),
               batch: trimmedBatch, // Preserves exact casing: e.g. Sf2600577, Sf2600816 from mother-system SQL
               rollQty: rollQty || 1,
@@ -683,6 +688,8 @@ export function parseSqlDump(
           : null,
         customerName: incoming.customerName || existing.customerName,
         shortQty: incoming.shortQty || existing.shortQty,
+        grade: existing.grade || incoming.grade,
+        linkedReceives: existing.linkedReceives,
         requisitionImage: incoming.requisitionImage || existing.requisitionImage,
         requisitionImageMimeType: incoming.requisitionImageMimeType || existing.requisitionImageMimeType,
       });

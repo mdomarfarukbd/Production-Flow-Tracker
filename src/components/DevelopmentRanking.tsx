@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { DeliveryRecord } from '../types';
+import { isSampleDelivery } from '../services/receiveValidation';
 import { Award, ArrowUpDown, Filter, XCircle, TrendingUp, Layers, Scale } from 'lucide-react';
 
 interface DevelopmentRankingProps {
@@ -44,7 +45,7 @@ export const DevelopmentRanking: React.FC<DevelopmentRankingProps> = ({
     }> = {};
 
     records.forEach(r => {
-      const dev = (r.development || 'UNKNOWN').trim().toUpperCase();
+      const dev = isSampleDelivery(r) ? 'Sample' : (r.development || 'UNKNOWN').trim().toUpperCase();
       if (!map[dev]) {
         map[dev] = {
           development: dev,

@@ -1,15 +1,15 @@
 import React, { useState } from 'react';
-import { UserRole, UserAccount } from '../types';
-import { getStoredUsers } from '../services/storage';
+import { UserRole } from '../types';
+import { AuthSessionUser, loginOnServer } from '../services/storage';
 import { TplLogo } from './TplLogo';
-import { X, Lock, User, AlertCircle, RotateCcw } from 'lucide-react';
+import { X, Lock, User, AlertCircle, RotateCcw, Loader2 } from 'lucide-react';
 
 interface LoginModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onLoginSuccess: (role: UserRole, username?: string) => void;
+  onLoginSuccess: (role: UserRole, username?: string, sessionUser?: AuthSessionUser) => void;
   customLogoSrc?: string;
-  users?: UserAccount[];
+  companyName?: string;
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
@@ -17,60 +17,40 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   onClose,
   onLoginSuccess,
   customLogoSrc,
-  users,
+  companyName,
 }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   if (!isOpen) return null;
 
-  // Dynamic Login handler
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
     const cleanUser = username.trim().toLowerCase();
-    const cleanPass = password.trim();
-
-    // 1. Check against dynamic registered users
-    const activeUsers = users && users.length > 0 ? users : getStoredUsers();
-    const matchedUser = activeUsers.find(u => u.username.toLowerCase() === cleanUser);
-
-    if (matchedUser) {
-      const defaultPass = matchedUser.role === 'admin' ? 'admin123' : 'editor123';
-      const userPass = matchedUser.password || defaultPass;
-
-      if (
-        cleanPass === userPass ||
-        cleanPass === defaultPass ||
-        cleanPass === 'admin' ||
-        cleanPass === 'editor' ||
-        cleanPass === 'tpl123'
-      ) {
-        onLoginSuccess(matchedUser.role, matchedUser.fullName || matchedUser.username);
-        onClose();
-        return;
-      }
+    const cleanPass = password;
+    if (!cleanUser || !cleanPass) {
+      setError('Please enter both username and password.');
+      return;
     }
 
-    // 2. Fallbacks for default accounts
-    if (cleanUser === 'admin' && (cleanPass === 'admin123' || cleanPass === 'admin' || cleanPass === 'tpl123')) {
-      onLoginSuccess('admin', 'Administrator');
+    setIsSubmitting(true);
+    const res = await loginOnServer(cleanUser, cleanPass);
+    setIsSubmitting(false);
+
+    if (res.success && res.user) {
+      setPassword('');
+      onLoginSuccess(res.user.role, res.user.fullName || res.user.username, res.user);
       onClose();
       return;
     }
 
-    if (cleanUser === 'editor' && (cleanPass === 'editor123' || cleanPass === 'editor' || cleanPass === 'tpl123')) {
-      onLoginSuccess('editor', 'Editor');
-      onClose();
-      return;
-    }
-
-    setError('Invalid username or password. Please verify your credentials.');
+    setError(res.error || 'Invalid username or password. Please verify your credentials.');
   };
 
-  // Login Clear behavior (Repairs existing problem)
   const handleClear = () => {
     setUsername('');
     setPassword('');
@@ -83,11 +63,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         {/* Header */}
         <div className="bg-[#04342c] text-white px-6 py-5 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <TplLogo variant="white" size="sm" customSrc={customLogoSrc} />
+            <TplLogo variant="white" size="sm" customSrc={customLogoSrc} companyName={companyName} />
           </div>
           <button
             onClick={onClose}
             className="text-white/70 hover:text-white rounded-md p-1 transition-colors"
+            disabled={isSubmitting}
           >
             <X className="w-5 h-5" />
           </button>
@@ -96,9 +77,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         {/* Form Body */}
         <form onSubmit={handleLogin} className="p-6 space-y-4">
           <div className="text-center pb-1">
-            <h2 className="text-base font-bold text-slate-800">[Company Name] Workspace Login</h2>
+            <h2 className="text-base font-bold text-slate-800">{companyName || 'TPL'} Workspace Login</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Access authenticated workspace with Admin or Editor permissions
+              Server-verified workspace login for Admin or Editor roles
             </p>
           </div>
 
@@ -119,7 +100,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                 type="text"
                 value={username}
                 onChange={e => setUsername(e.target.value)}
-                placeholder="admin or editor"
+                placeholder="Enter username"
+                autoComplete="username"
                 className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-300 focus:outline-hidden focus:ring-1 focus:ring-[#04342c] text-slate-800"
                 required
               />
@@ -137,17 +119,18 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                 value={password}
                 onChange={e => setPassword(e.target.value)}
                 placeholder="••••••••"
+                autoComplete="current-password"
                 className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-300 focus:outline-hidden focus:ring-1 focus:ring-[#04342c] text-slate-800"
                 required
               />
             </div>
           </div>
 
-          {/* Form Controls: Clear and Submit */}
           <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={handleClear}
+              disabled={isSubmitting}
               className="flex items-center gap-1 px-3 py-2 text-xs font-semibold rounded-md border border-slate-300 text-slate-600 hover:bg-slate-50 transition-colors"
               title="Clear input fields"
             >
@@ -157,9 +140,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
             <button
               type="submit"
-              className="flex-1 py-2 text-xs font-bold rounded-md bg-[#04342c] text-white hover:bg-[#032620] transition-all shadow-xs"
+              disabled={isSubmitting}
+              className="flex-1 py-2 text-xs font-bold rounded-md bg-[#04342c] text-white hover:bg-[#032620] disabled:opacity-60 transition-all shadow-xs flex items-center justify-center gap-2"
             >
-              Login to Workspace
+              {isSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{isSubmitting ? 'Verifying...' : 'Login to Workspace'}</span>
             </button>
           </div>
         </form>

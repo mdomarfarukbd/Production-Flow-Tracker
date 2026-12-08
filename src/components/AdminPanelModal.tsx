@@ -16,7 +16,17 @@ import {
   extractRecordDate,
   syncSqlDumpToServer,
   resetRecordsOnServer,
+  AuditEventRecord,
+  BackupSnapshotInfo,
+  fetchAuditLogFromServer,
+  fetchBackupsListFromServer,
+  createBackupSnapshotOnServer,
+  downloadBackupZipFromServer,
+  restoreBackupFromDateOnServer,
+  restoreBackupFromZipBase64OnServer,
 } from '../services/storage';
+import { formatWeightDisplay } from './PublicDashboard';
+import { isSampleDelivery } from '../services/receiveValidation';
 import {
   X,
   Shield,
@@ -42,6 +52,14 @@ import {
   HardHat,
   Ban,
   Database,
+  Building2,
+  Calendar,
+  CalendarCheck2,
+  History,
+  ArchiveRestore,
+  RefreshCw,
+  Search,
+  HardDriveDownload,
 } from 'lucide-react';
 import { ManpowerManagement } from './ManpowerManagement';
 
@@ -61,9 +79,20 @@ interface AdminPanelModalProps {
   onToggleCancelBatch?: (recordId: string, cancel: boolean, reason?: string) => void;
   onBulkDeleteRecords?: (recordIds: string[]) => void;
   onLoadDemoRecords?: () => Promise<void> | void;
+  onDataRestored?: () => void;
 }
 
-export type AdminSection = 'branding' | 'layout' | 'backup' | 'bulkDelete' | 'cancelledBatches' | 'users' | 'manpower';
+export type AdminSection =
+  | 'branding'
+  | 'layout'
+  | 'holidays'
+  | 'backup'
+  | 'backups'
+  | 'audit'
+  | 'bulkDelete'
+  | 'cancelledBatches'
+  | 'users'
+  | 'manpower';
 
 const DEFAULT_SECTION_ORDER: DashboardSectionId[] = [
   'summary_cards',
@@ -86,7 +115,7 @@ const SECTION_DESCRIPTIONS: Record<DashboardSectionId, { title: string; subtitle
   },
   customer_short_pie: {
     title: 'Top 6 Customer & Short Qty Ranking Pie Charts',
-    subtitle: '50/50 column row: Top 6 Customer Deliveries & Devs with Short Lots',
+    subtitle: '50/50 column row: Top 6 Customer Deliveries & Devs with Short Batches',
     icon: '🥧',
   },
   calendar: {
@@ -117,16 +146,21 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   onToggleCancelBatch,
   onBulkDeleteRecords,
   onLoadDemoRecords,
+  onDataRestored,
 }) => {
   const [activeSection, setActiveSection] = useState<AdminSection>(initialSection);
   const [feedback, setFeedback] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
-  // Sync initialSection whenever modal opens
+  // Company Name state
+  const [companyNameInput, setCompanyNameInput] = useState(settings.companyName || 'TPL');
+
+  // Sync initialSection and companyName whenever modal opens or settings change
   useEffect(() => {
     if (initialSection) {
       setActiveSection(initialSection);
     }
-  }, [initialSection, isOpen]);
+    setCompanyNameInput(settings.companyName || 'TPL');
+  }, [initialSection, isOpen, settings.companyName]);
 
   // New user form state
   const [newUsername, setNewUsername] = useState('');
@@ -164,6 +198,85 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [cancelBatchSearch, setCancelBatchSearch] = useState('');
   const [selectedBatchToCancel, setSelectedBatchToCancel] = useState<DeliveryRecord | null>(null);
   const [cancellationReason, setCancellationReason] = useState('');
+
+  // Holidays & Calendar Comments state
+  const [holidayDate, setHolidayDate] = useState(() => {
+    const today = new Date();
+    const y = today.getFullYear();
+    const m = String(today.getMonth() + 1).padStart(2, '0');
+    const d = String(today.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  });
+  const [holidayComment, setHolidayComment] = useState('');
+  const [holidaySearchQuery, setHolidaySearchQuery] = useState('');
+  const [editingHolidayDate, setEditingHolidayDate] = useState<string | null>(null);
+
+  const handleSaveHoliday = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!holidayDate || !holidayComment.trim()) {
+      setFeedback({ message: 'Please provide both a date and a short comment for the holiday.', type: 'error' });
+      return;
+    }
+    const cleanComment = holidayComment.trim();
+    const currentHolidays = { ...(settings.holidays || {}) };
+    currentHolidays[holidayDate] = cleanComment;
+    onUpdateSettings({ ...settings, holidays: currentHolidays });
+    setFeedback({
+      message: `Holiday saved: "${cleanComment}" for ${holidayDate}`,
+      type: 'success',
+    });
+    setHolidayComment('');
+    setEditingHolidayDate(null);
+    setTimeout(() => setFeedback(null), 3000);
+  };
+
+  const handleDeleteHoliday = (date: string) => {
+    const currentHolidays = { ...(settings.holidays || {}) };
+    delete currentHolidays[date];
+    onUpdateSettings({ ...settings, holidays: currentHolidays });
+    setFeedback({ message: `Holiday removed for ${date}`, type: 'success' });
+    if (editingHolidayDate === date) {
+      setEditingHolidayDate(null);
+      setHolidayComment('');
+    }
+    setTimeout(() => setFeedback(null), 3000);
+  };
+
+  const handleEditHoliday = (date: string, comment: string) => {
+    setHolidayDate(date);
+    setHolidayComment(comment);
+    setEditingHolidayDate(date);
+  };
+
+  // Bulk add all Fridays for the month of holidayDate as Weekly Holiday
+  const handleBulkAddFridays = () => {
+    if (!holidayDate) return;
+    const parts = holidayDate.split('-');
+    if (parts.length < 2) return;
+    const y = parseInt(parts[0], 10);
+    const m = parseInt(parts[1], 10) - 1;
+    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    const newHolidays = { ...(settings.holidays || {}) };
+    let addedCount = 0;
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const d = new Date(y, m, day);
+      if (d.getDay() === 5) { // 5 is Friday
+        const dStr = `${y}-${String(m + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        if (!newHolidays[dStr]) {
+          newHolidays[dStr] = 'Weekly Holiday';
+          addedCount++;
+        }
+      }
+    }
+
+    onUpdateSettings({ ...settings, holidays: newHolidays });
+    setFeedback({
+      message: `Added ${addedCount} Friday(s) as "Weekly Holiday" for ${new Date(y, m).toLocaleString('default', { month: 'long', year: 'numeric' })}`,
+      type: 'success',
+    });
+    setTimeout(() => setFeedback(null), 3500);
+  };
 
   // Cancelled Batches List
   const cancelledRecords = useMemo(() => {
@@ -205,34 +318,111 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     return DEFAULT_SECTION_ORDER;
   }, [settings.dashboardSectionOrder]);
 
-  // Handle Logo 1 Upload (Dark / Green Nora's version)
-  const handleLogo1Upload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Overall Database Statistics for Admin Screen
+  const adminStats = useMemo(() => {
+    let delKg = 0;
+    let delBatches = 0;
+    let pendKg = 0;
+    let pendBatches = 0;
+    let holdBatches = 0;
+    const devSet = new Set<string>();
+    const custSet = new Set<string>();
+
+    records.forEach(r => {
+      if (isSampleDelivery(r)) {
+        devSet.add('Sample');
+      } else if (r.development) {
+        devSet.add(r.development.trim().toUpperCase());
+      }
+      if (r.customerName) custSet.add(r.customerName.trim());
+      if (r.status === 'Delivered') {
+        delKg += r.kgQty || 0;
+        delBatches += 1;
+      } else {
+        pendKg += r.kgQty || 0;
+        pendBatches += 1;
+      }
+      if (r.priority === 'Hold') {
+        holdBatches += 1;
+      }
+    });
+
+    return {
+      delKg: Math.round(delKg),
+      delBatches,
+      pendKg: Math.round(pendKg),
+      pendBatches,
+      holdBatches,
+      uniqueDevs: devSet.size,
+      uniqueCusts: custSet.size,
+    };
+  }, [records]);
+
+  // Helper: Compress logo image to small dimensions (max 400x140) to prevent localStorage quota exhaustion
+  const resizeLogoImage = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = e => {
+        const img = new window.Image();
+        img.onload = () => {
+          const maxW = 280;
+          const maxH = 90;
+          let w = img.width;
+          let h = img.height;
+          if (w > maxW || h > maxH) {
+            const ratio = Math.min(maxW / w, maxH / h);
+            w = Math.round(w * ratio);
+            h = Math.round(h * ratio);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.82));
+          } else {
+            resolve(e.target?.result as string);
+          }
+        };
+        img.onerror = reject;
+        img.src = e.target?.result as string;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  };
+
+  // Handle Logo 1 Upload (Dark / Green Nora's version, auto-optimized)
+  const handleLogo1Upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64 = reader.result as string;
+    try {
+      const base64 = await resizeLogoImage(file);
       onUpdateSettings({ ...settings, customLogo1: base64, reportLogoChoice: 'logo1', publicLogoChoice: 'logo1' });
       setFeedback({ message: 'Logo 1 (Dark / Green) uploaded and applied to daily report & public page.', type: 'success' });
       setTimeout(() => setFeedback(null), 3000);
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      console.error('Logo upload error:', err);
+      setFeedback({ message: 'Failed to process logo image. Please try another image.', type: 'error' });
+    }
   };
 
-  // Handle Logo 2 Upload (White / Light version)
-  const handleLogo2Upload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle Logo 2 Upload (White / Light version, auto-optimized)
+  const handleLogo2Upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64 = reader.result as string;
+    try {
+      const base64 = await resizeLogoImage(file);
       onUpdateSettings({ ...settings, customLogo2: base64, reportLogoChoice: 'logo2' });
       setFeedback({ message: 'Logo 2 (White / Light) uploaded and applied to daily report.', type: 'success' });
       setTimeout(() => setFeedback(null), 3000);
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      console.error('Logo upload error:', err);
+      setFeedback({ message: 'Failed to process logo image. Please try another image.', type: 'error' });
+    }
   };
 
   // Handle SQL Dump File Import (Directly syncs with server database + local storage)
@@ -457,6 +647,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           username: cleanUser,
           role: editRole,
           password: editPassword.trim() ? editPassword.trim() : u.password,
+          mustChangePassword: editPassword.trim() ? false : u.mustChangePassword,
         };
       }
       return u;
@@ -479,12 +670,18 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       return;
     }
 
+    if (!newPassword.trim() || newPassword.trim().length < 6) {
+      setFeedback({ message: 'Please set a password of at least 6 characters for the new user.', type: 'error' });
+      return;
+    }
+
     const newUser: UserAccount = {
       id: `u-${Date.now()}`,
       username: cleanUser,
       fullName: newFullName.trim() || cleanUser,
       role: newUserRole,
-      password: newPassword.trim() || (newUserRole === 'admin' ? 'admin123' : 'editor123'),
+      password: newPassword.trim(),
+      mustChangePassword: false,
       lastActive: 'New',
     };
 
@@ -505,6 +702,130 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     onUpdateUsers(users.filter(u => u.id !== id));
     setFeedback({ message: `User @${username} removed.`, type: 'success' });
     setTimeout(() => setFeedback(null), 3000);
+  };
+
+  // Audit Log tab state & loader
+  const [auditEvents, setAuditEvents] = useState<AuditEventRecord[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditEntityFilter, setAuditEntityFilter] = useState<string>('all');
+  const [auditSearchQuery, setAuditSearchQuery] = useState('');
+  const [auditStartDate, setAuditStartDate] = useState('');
+  const [auditEndDate, setAuditEndDate] = useState('');
+
+  // Backups & Restore tab state & handlers
+  const [backupsList, setBackupsList] = useState<BackupSnapshotInfo[]>([]);
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const [confirmRestoreDate, setConfirmRestoreDate] = useState<string | null>(null);
+  const zipRestoreInputRef = useRef<HTMLInputElement>(null);
+
+  const loadAuditEvents = async () => {
+    setAuditLoading(true);
+    const res = await fetchAuditLogFromServer({
+      entityType: auditEntityFilter,
+      q: auditSearchQuery,
+      startDate: auditStartDate,
+      endDate: auditEndDate,
+      limit: 250,
+    });
+    setAuditLoading(false);
+    if (res.success && res.events) {
+      setAuditEvents(res.events);
+    } else if (res.error) {
+      setFeedback({ message: res.error, type: 'error' });
+    }
+  };
+
+  const loadBackupsList = async () => {
+    setBackupsLoading(true);
+    const res = await fetchBackupsListFromServer();
+    setBackupsLoading(false);
+    if (res.success && res.backups) {
+      setBackupsList(res.backups);
+    } else if (res.error) {
+      setFeedback({ message: res.error, type: 'error' });
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (activeSection === 'audit') {
+      loadAuditEvents();
+    } else if (activeSection === 'backups') {
+      loadBackupsList();
+    }
+  }, [isOpen, activeSection]);
+
+  const handleCreateManualSnapshot = async () => {
+    setBackupsLoading(true);
+    const res = await createBackupSnapshotOnServer();
+    setBackupsLoading(false);
+    if (res.success) {
+      if (res.backups) setBackupsList(res.backups);
+      else loadBackupsList();
+      setFeedback({ message: `Snapshot saved for ${res.date || 'today'}.`, type: 'success' });
+      setTimeout(() => setFeedback(null), 3000);
+    } else {
+      setFeedback({ message: res.error || 'Failed to create snapshot.', type: 'error' });
+    }
+  };
+
+  const handleDownloadZipBackup = async () => {
+    const res = await downloadBackupZipFromServer();
+    if (res.success) {
+      setFeedback({ message: 'Full system backup ZIP downloaded.', type: 'success' });
+      setTimeout(() => setFeedback(null), 3000);
+    } else {
+      setFeedback({ message: res.error || 'Failed to download backup ZIP.', type: 'error' });
+    }
+  };
+
+  const handleRestoreSnapshotDate = async (date: string) => {
+    setIsRestoringBackup(true);
+    const res = await restoreBackupFromDateOnServer(date);
+    setIsRestoringBackup(false);
+    setConfirmRestoreDate(null);
+    if (res.success) {
+      onDataRestored?.();
+      loadBackupsList();
+      setFeedback({
+        message: `Backup ${date} restored cleanly (${(res.restoredFiles || []).join(', ')}). Previous live files preserved in pre-restore snapshot.`,
+        type: 'success',
+      });
+    } else {
+      setFeedback({ message: res.error || 'Failed to restore snapshot.', type: 'error' });
+    }
+  };
+
+  const handleRestoreZipUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!result) {
+        setFeedback({ message: 'Unable to read ZIP file.', type: 'error' });
+        return;
+      }
+      setIsRestoringBackup(true);
+      const res = await restoreBackupFromZipBase64OnServer(result);
+      setIsRestoringBackup(false);
+      if (res.success) {
+        onDataRestored?.();
+        loadBackupsList();
+        setFeedback({
+          message: `ZIP backup restored (${(res.restoredFiles || []).join(', ')}). Data synchronized across application.`,
+          type: 'success',
+        });
+      } else {
+        setFeedback({ message: res.error || 'Failed to restore from ZIP archive.', type: 'error' });
+      }
+    };
+    reader.onerror = () => {
+      setFeedback({ message: 'Failed to read selected ZIP archive.', type: 'error' });
+    };
+    reader.readAsDataURL(file);
+    if (zipRestoreInputRef.current) zipRestoreInputRef.current.value = '';
   };
 
   const handleMoveSection = (index: number, direction: 'up' | 'down') => {
@@ -529,7 +850,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   // Critical React Hook Safety: Unconditional early return placed strictly after all hooks
   if (!isOpen) return null;
 
-  const isWideSection = activeSection === 'manpower';
+  const isWideSection =
+    activeSection === 'manpower' || activeSection === 'audit' || activeSection === 'backups';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto">
@@ -543,49 +865,67 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           <div className="flex items-center gap-2.5">
             <Shield className="w-5 h-5 text-emerald-300" />
             <div>
-              <h2 className="text-base font-bold tracking-wide">[Company Name] Administration Control Panel</h2>
+              <h2 className="text-base font-bold tracking-wide">{settings.companyName || 'TPL'} Administration Control Panel</h2>
               <p className="text-xs text-emerald-200">
-                Logo Management, Dashboard Layout, SQL/JSON Import, Users, and Manpower Operations
+                Company Branding, Dashboard Layout, SQL/JSON Import, Users, and Operations
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="text-white/70 hover:text-white rounded-md p-1 transition-colors"
+            className="text-white/70 hover:text-white rounded-md p-1 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
+        {/* Live Admin Statistics Overview */}
+        <div className="bg-emerald-950 text-white px-6 py-2.5 border-b border-emerald-900 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+          <div className="bg-white/10 rounded px-2.5 py-1.5 flex flex-col justify-between">
+            <span className="text-[10px] text-emerald-300 font-bold uppercase tracking-wider">Total Records</span>
+            <div className="flex items-baseline gap-1 mt-0.5">
+              <span className="text-base font-black font-mono">{records.length.toLocaleString()}</span>
+              <span className="text-[10px] text-emerald-200">Batches</span>
+            </div>
+          </div>
+          <div className="bg-white/10 rounded px-2.5 py-1.5 flex flex-col justify-between">
+            <span className="text-[10px] text-emerald-300 font-bold uppercase tracking-wider">Delivered Volume</span>
+            <div className="flex items-baseline gap-1 mt-0.5">
+              <span className="text-base font-black font-mono text-emerald-300">{formatWeightDisplay(adminStats.delKg, true)}</span>
+              <span className="text-[10px] text-emerald-200">({adminStats.delBatches} Batches)</span>
+            </div>
+          </div>
+          <div className="bg-white/10 rounded px-2.5 py-1.5 flex flex-col justify-between">
+            <span className="text-[10px] text-amber-300 font-bold uppercase tracking-wider">Pending Staging</span>
+            <div className="flex items-baseline gap-1 mt-0.5">
+              <span className="text-base font-black font-mono text-amber-300">{formatWeightDisplay(adminStats.pendKg, true)}</span>
+              <span className="text-[10px] text-amber-200">({adminStats.pendBatches} Batches)</span>
+            </div>
+          </div>
+          <div className="bg-white/10 rounded px-2.5 py-1.5 flex flex-col justify-between">
+            <span className="text-[10px] text-orange-300 font-bold uppercase tracking-wider">Hold / Cancelled</span>
+            <div className="flex items-baseline gap-1 mt-0.5">
+              <span className="text-base font-black font-mono text-orange-300">{adminStats.holdBatches} Hold</span>
+              <span className="text-[10px] text-slate-300">· {cancelledRecords.length} Cancelled</span>
+            </div>
+          </div>
+        </div>
+
         {/* Section Navigation Tabs */}
         <div className="flex border-b border-slate-200 bg-slate-50 text-xs font-semibold overflow-x-auto">
-          {/* 1. Manpower Tab (Highlighted) */}
-          <button
-            onClick={() => setActiveSection('manpower')}
-            className={`py-3 px-3 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
-              activeSection === 'manpower'
-                ? 'border-[#04342c] text-[#04342c] bg-white font-bold'
-                : 'border-transparent text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Users className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Manpower</span>
-            <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-100 text-emerald-800 font-bold">
-              {manpowerActivities.length}
-            </span>
-          </button>
 
-          {/* 2. Logo Branding Tab */}
+          {/* 1. Company Name & Logo Branding Tab */}
           <button
+            type="button"
             onClick={() => setActiveSection('branding')}
-            className={`py-3 px-3 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+            className={`py-3 px-3.5 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
               activeSection === 'branding'
                 ? 'border-[#04342c] text-[#04342c] bg-white font-bold'
                 : 'border-transparent text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Palette className="w-3.5 h-3.5" />
-            <span>Logo</span>
+            <Building2 className="w-3.5 h-3.5" />
+            <span>Company & Logo Branding</span>
           </button>
 
           {/* 3. Dashboard Layout Tab */}
@@ -599,6 +939,20 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           >
             <LayoutGrid className="w-3.5 h-3.5" />
             <span>Dashboard Layout</span>
+          </button>
+
+          {/* Holidays & Calendar Tab */}
+          <button
+            type="button"
+            onClick={() => setActiveSection('holidays')}
+            className={`py-3 px-3 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              activeSection === 'holidays'
+                ? 'border-amber-600 text-amber-900 bg-white font-bold'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Calendar className="w-3.5 h-3.5 text-amber-600" />
+            <span>Holidays ({Object.keys(settings.holidays || {}).length})</span>
           </button>
 
           {/* 4. SQL / JSON Tab */}
@@ -652,6 +1006,34 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             <KeyRound className="w-3.5 h-3.5" />
             <span>Users & Password</span>
           </button>
+
+          {/* 7. Server Backups & Restore Tab */}
+          <button
+            type="button"
+            onClick={() => setActiveSection('backups')}
+            className={`py-3 px-3 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              activeSection === 'backups'
+                ? 'border-[#04342c] text-[#04342c] bg-white font-bold'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <ArchiveRestore className="w-3.5 h-3.5" />
+            <span>Backups & Restore</span>
+          </button>
+
+          {/* 8. Audit Log Tab */}
+          <button
+            type="button"
+            onClick={() => setActiveSection('audit')}
+            className={`py-3 px-3 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              activeSection === 'audit'
+                ? 'border-[#04342c] text-[#04342c] bg-white font-bold'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>Audit Log</span>
+          </button>
         </div>
 
         {/* Feedback Alert */}
@@ -687,7 +1069,47 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           {/* 1. BRANDING & TWO LOGO UPLOADS WITH USAGE ASSIGNMENTS */}
           {activeSection === 'branding' && (
             <div className="space-y-6">
-              {/* Section 1A: Two Logo Upload Options */}
+              {/* Section 1A: Company / Factory Name */}
+              <div className="p-4 rounded-lg border border-emerald-200 bg-emerald-50/40 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-950">
+                      Company / Mill Name
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      This company name appears on the Delivery Management Workspace header, reports, and logins.
+                    </p>
+                  </div>
+                  {settings.companyName && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold border border-emerald-300">
+                      Custom Name Set
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={companyNameInput}
+                    onChange={e => setCompanyNameInput(e.target.value)}
+                    placeholder="e.g. Apex Textile Mills Ltd, Divine Textiles, TPL..."
+                    className="flex-1 px-3 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded-md focus:outline-hidden focus:ring-1 focus:ring-[#04342c]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = companyNameInput.trim();
+                      onUpdateSettings({ ...settings, companyName: clean || 'TPL' });
+                      setFeedback({ message: `Company Name updated to "${clean || 'TPL'}"`, type: 'success' });
+                      setTimeout(() => setFeedback(null), 3000);
+                    }}
+                    className="px-4 py-1.5 bg-[#04342c] text-white font-bold rounded-md hover:bg-[#032620] transition-colors cursor-pointer shrink-0"
+                  >
+                    Save Name
+                  </button>
+                </div>
+              </div>
+
+              {/* Section 1B: Two Logo Upload Options */}
               <div>
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 mb-1">
                   1. Upload Two Logo Types
@@ -914,6 +1336,39 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Section 1D: PL Tracker Two-Way Integration URL */}
+              <div className="pt-4 border-t border-slate-200 space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800">
+                  4. PL Creation / PL Tracker Integration URL
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Used by the &ldquo;Entry PL&rdquo; button on the Edit Batch screen to launch your PL Creation app and auto-grab that batch&apos;s fields.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="url"
+                    value={settings.plTrackerUrl || ''}
+                    onChange={e =>
+                      onUpdateSettings({ ...settings, plTrackerUrl: e.target.value })
+                    }
+                    placeholder="https://your-pl-tracker-app.example.com"
+                    className="flex-1 min-w-[220px] px-3 py-2 text-xs font-mono rounded-md border border-slate-300 bg-white focus:outline-hidden focus:ring-1 focus:ring-[#04342c]"
+                  />
+                  {settings.plTrackerUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ ...settings, plTrackerUrl: '' })}
+                      className="px-3 py-2 rounded-md border border-slate-300 text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <p className="text-[10.5px] font-mono text-slate-500 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 break-all">
+                  Incoming URL format from PL Tracker: ?from=pl&amp;batch=...&amp;development=...&amp;customerName=...&amp;salesOrder=...&amp;color=...&amp;rollQty=...&amp;kgQty=...
+                </p>
               </div>
             </div>
           )}
@@ -1193,10 +1648,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
               <div className="p-4 rounded-lg border border-emerald-200 bg-emerald-50/50 space-y-3">
                 <div className="flex items-center gap-2 text-emerald-950 font-bold">
                   <Database className="w-4 h-4 text-emerald-700" />
-                  <span>Load Clean Demo Dataset (Zero Customer Data)</span>
+                  <span>Load Clean Demo Dataset (Delivery + Receive & Stock)</span>
                 </div>
                 <p className="text-[11px] text-slate-600 leading-relaxed">
-                  Reset the database to clean, realistic synthetic demo fabric batches without any proprietary customer information. Perfect for demonstrations, training, and testing daily reports.
+                  Reset the database to clean, realistic synthetic demo batches across both Delivery and Greige Receiving/Stock ledgers without any proprietary customer data. Ideal for demonstrations, aging/stock training, and report verification.
                 </p>
                 <button
                   type="button"
@@ -1204,7 +1659,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     if (onLoadDemoRecords) {
                       await onLoadDemoRecords();
                       setFeedback({
-                        message: 'Loaded realistic demo records into database. No customer data is stored.',
+                        message: 'Loaded paired synthetic demo Delivery & Receive records into database.',
                         type: 'success',
                       });
                     }
@@ -1212,7 +1667,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   className="px-4 py-2 rounded bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors shadow-xs cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Load Clean Demo Dataset (15 records)</span>
+                  <span>Load Clean Demo Dataset (Delivery + Receive)</span>
                 </button>
               </div>
             </div>
@@ -1463,6 +1918,296 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   );
                 })}
               </div>
+
+              {/* Public Stock KPI Visibility Toggle */}
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
+                    Public Dashboard: Current Stock KG KPI
+                  </h4>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    When enabled, displays a single read-only Current Stock KG summary card on the public dashboard without exposing batch, customer, or PO details.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(settings.showStockOnPublic)}
+                  onClick={() => {
+                    const nextVal = !Boolean(settings.showStockOnPublic);
+                    onUpdateSettings({ ...settings, showStockOnPublic: nextVal });
+                    setFeedback({
+                      message: `Public Current Stock KG card ${nextVal ? 'enabled' : 'disabled'}.`,
+                      type: 'success',
+                    });
+                    setTimeout(() => setFeedback(null), 2500);
+                  }}
+                  className={`px-3.5 py-2 rounded-md text-xs font-bold border transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                    settings.showStockOnPublic
+                      ? 'bg-[#04342c] text-white border-[#04342c]'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  {settings.showStockOnPublic ? 'Enabled on Public' : 'Hidden (Default)'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* HOLIDAYS & CALENDAR SHORT COMMENTS */}
+          {activeSection === 'holidays' && (
+            <div className="space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200 gap-2">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+                    <span className="text-base">🏖️</span>
+                    <span>Holiday Management & Calendar Short Comments</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Add short comments on factory and official holidays. These comments will show directly inside the calendar cells on holidays.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                    {Object.keys(settings.holidays || {}).length} Total Holidays Configured
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* Left Column: Add / Edit Holiday Form (5 cols) */}
+                <div className="lg:col-span-5 space-y-4">
+                  <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3.5">
+                    <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                      <div className="font-bold text-xs text-slate-800 flex items-center gap-1.5">
+                        <CalendarCheck2 className="w-4 h-4 text-amber-600" />
+                        <span>{editingHolidayDate ? 'Edit Holiday Comment' : 'Add Holiday Comment'}</span>
+                      </div>
+                      {editingHolidayDate && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingHolidayDate(null);
+                            setHolidayComment('');
+                          }}
+                          className="text-[11px] text-slate-500 hover:text-slate-800 font-semibold underline cursor-pointer"
+                        >
+                          Cancel Edit
+                        </button>
+                      )}
+                    </div>
+
+                    <form onSubmit={handleSaveHoliday} className="space-y-3">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Date (YYYY-MM-DD)
+                        </label>
+                        <input
+                          type="date"
+                          value={holidayDate}
+                          onChange={e => setHolidayDate(e.target.value)}
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-medium focus:ring-2 focus:ring-[#04342c] focus:outline-hidden"
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Short Comment / Reason
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={40}
+                          value={holidayComment}
+                          onChange={e => setHolidayComment(e.target.value)}
+                          placeholder="e.g. Eid-ul-Fitr, Weekly Holiday, Factory Off"
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-bold text-slate-800 focus:ring-2 focus:ring-[#04342c] focus:outline-hidden"
+                          required
+                        />
+                        <div className="flex justify-between items-center text-[10px] text-slate-400 mt-0.5">
+                          <span>Appears directly inside the calendar day cell</span>
+                          <span>{holidayComment.length}/40</span>
+                        </div>
+                      </div>
+
+                      {/* Quick Preset Buttons */}
+                      <div>
+                        <label className="block text-[10.5px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                          Quick Presets (Click to insert)
+                        </label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            'Weekly Holiday',
+                            'Eid-ul-Fitr',
+                            'Eid-ul-Adha',
+                            'Victory Day',
+                            'Independence Day',
+                            'May Day',
+                            'Durga Puja',
+                            'Factory Maintenance',
+                            'Govt Holiday',
+                          ].map(preset => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setHolidayComment(preset)}
+                              className={`px-2 py-0.5 rounded text-[10.5px] font-semibold border transition-all cursor-pointer ${
+                                holidayComment === preset
+                                  ? 'bg-amber-100 text-amber-900 border-amber-400 font-bold shadow-2xs'
+                                  : 'bg-slate-50 hover:bg-amber-50 text-slate-700 hover:text-amber-900 border-slate-200'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="pt-2 flex items-center gap-2">
+                        <button
+                          type="submit"
+                          disabled={!holidayDate || !holidayComment.trim()}
+                          className="flex-1 py-2 px-3 text-xs font-bold bg-[#04342c] hover:bg-[#032620] disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer shadow-xs flex items-center justify-center gap-1.5"
+                        >
+                          <Check className="w-3.5 h-3.5 text-emerald-300" />
+                          <span>{editingHolidayDate ? 'Update Holiday Comment' : 'Save Holiday Comment'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+
+                  {/* Batch Assistant: Add all Fridays in month */}
+                  <div className="bg-amber-50/70 p-3.5 rounded-xl border border-amber-200/90 space-y-2">
+                    <div className="text-[11px] font-bold text-amber-950 flex items-center gap-1.5">
+                      <span>⚡</span>
+                      <span>Batch Utility: Weekly Holidays</span>
+                    </div>
+                    <p className="text-[10.5px] text-amber-900">
+                      Instantly mark all Fridays for the month of <span className="font-bold underline">{holidayDate.substring(0, 7) || 'selected month'}</span> as "Weekly Holiday".
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleBulkAddFridays}
+                      className="w-full py-1.5 px-3 text-[11px] font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-lg transition-colors shadow-2xs cursor-pointer flex items-center justify-center gap-1.5"
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Add All Fridays as Weekly Holiday</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Right Column: Configured Holidays List (7 cols) */}
+                <div className="lg:col-span-7 space-y-3">
+                  <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                      <div className="font-bold text-xs text-slate-800">
+                        Configured Holidays & Calendar Notes
+                      </div>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          value={holidaySearchQuery}
+                          onChange={e => setHolidaySearchQuery(e.target.value)}
+                          placeholder="Search holidays..."
+                          className="w-full sm:w-48 pl-2.5 pr-6 py-1 text-[11px] border border-slate-300 rounded-md focus:ring-1 focus:ring-[#04342c] focus:outline-hidden"
+                        />
+                        {holidaySearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setHolidaySearchQuery('')}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 font-bold text-xs cursor-pointer"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Table of holidays */}
+                    <div className="overflow-x-auto max-h-[380px] overflow-y-auto border border-slate-100 rounded-lg">
+                      {Object.keys(settings.holidays || {}).length === 0 ? (
+                        <div className="p-8 text-center text-slate-400">
+                          <span className="text-3xl block mb-2">🏖️</span>
+                          <p className="font-semibold text-xs text-slate-600">No holidays configured yet.</p>
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            Use the form on the left to set dates and short comments that will display in the calendar.
+                          </p>
+                        </div>
+                      ) : (
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead>
+                            <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold text-[10.5px] uppercase tracking-wider sticky top-0 z-10">
+                              <th className="py-2 px-3">Date</th>
+                              <th className="py-2 px-3">Day</th>
+                              <th className="py-2 px-3">Short Comment</th>
+                              <th className="py-2 px-3 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {Object.entries(settings.holidays || {})
+                              .sort((a, b) => a[0].localeCompare(b[0]))
+                              .filter(([date, comment]) => {
+                                if (!holidaySearchQuery.trim()) return true;
+                                const q = holidaySearchQuery.toLowerCase();
+                                return date.toLowerCase().includes(q) || comment.toLowerCase().includes(q);
+                              })
+                              .map(([date, comment]) => {
+                                const [y, m, d] = date.split('-').map(Number);
+                                const dayDate = new Date(y, m - 1, d);
+                                const dayName = !isNaN(dayDate.getTime())
+                                  ? dayDate.toLocaleDateString('en-US', { weekday: 'short' })
+                                  : '-';
+                                const isCurrentEdit = editingHolidayDate === date;
+
+                                return (
+                                  <tr
+                                    key={date}
+                                    className={`hover:bg-slate-50/80 transition-colors ${
+                                      isCurrentEdit ? 'bg-amber-50/70' : ''
+                                    }`}
+                                  >
+                                    <td className="py-2 px-3 font-mono font-bold text-slate-800 whitespace-nowrap">
+                                      {date}
+                                    </td>
+                                    <td className="py-2 px-3 text-slate-500 font-semibold whitespace-nowrap">
+                                      {dayName}
+                                    </td>
+                                    <td className="py-2 px-3">
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-950 font-bold border border-amber-300 text-[11px]">
+                                        <span>🏖️</span>
+                                        <span>{comment}</span>
+                                      </span>
+                                    </td>
+                                    <td className="py-2 px-3 text-right whitespace-nowrap">
+                                      <div className="flex items-center justify-end gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleEditHoliday(date, comment)}
+                                          className="p-1 text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 rounded transition-colors cursor-pointer"
+                                          title="Edit holiday comment"
+                                        >
+                                          <Edit2 className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteHoliday(date)}
+                                          className="p-1 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                          title="Delete holiday"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
@@ -1569,7 +2314,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               <div className="text-[11px] text-slate-500 font-mono flex items-center gap-2 mt-0.5">
                                 <span>@{u.username}</span>
                                 <span className="text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.2 rounded font-sans">
-                                  {u.password ? 'Custom Password Set' : 'Default Pass (' + (u.role === 'admin' ? 'admin123' : 'editor123') + ')'}
+                                  {u.mustChangePassword ? 'Must change password on login' : 'Password Hashed (bcrypt)'}
                                 </span>
                               </div>
                             </div>
@@ -1642,11 +2387,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     <option value="admin">Admin (Full Access)</option>
                   </select>
                   <input
-                    type="text"
+                    type="password"
                     value={newPassword}
                     onChange={e => setNewPassword(e.target.value)}
-                    placeholder="Password (default: tpl123)"
+                    placeholder="Password (min 6 chars)"
                     className="px-2.5 py-1.5 rounded border border-slate-300 text-xs bg-white font-mono"
+                    minLength={6}
+                    required
                   />
                 </div>
                 <button
@@ -1656,6 +2403,300 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   Create User
                 </button>
               </form>
+            </div>
+          )}
+
+          {/* 7. SERVER BACKUPS & RESTORE */}
+          {activeSection === 'backups' && (
+            <div className="space-y-5">
+              <div className="p-4 rounded-lg border border-emerald-200 bg-emerald-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-950 flex items-center gap-2">
+                    <ArchiveRestore className="w-4 h-4 text-[#04342c]" />
+                    <span>Daily Snapshots & Full ZIP Disaster Recovery</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-600 mt-1">
+                    Daily snapshots retain up to 30 days on the server. Before any restore executes, current live files are automatically preserved in a <span className="font-mono font-semibold">pre-restore-*</span> safety directory.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleCreateManualSnapshot}
+                    disabled={backupsLoading}
+                    className="px-3 py-1.5 rounded bg-[#04342c] hover:bg-[#032620] text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${backupsLoading ? 'animate-spin' : ''}`} />
+                    <span>Create Snapshot Now</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadZipBackup}
+                    className="px-3 py-1.5 rounded bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <HardDriveDownload className="w-3.5 h-3.5" />
+                    <span>Download Full ZIP</span>
+                  </button>
+                  <label className="px-3 py-1.5 rounded bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer">
+                    <Upload className="w-3.5 h-3.5 text-[#04342c]" />
+                    <span>{isRestoringBackup ? 'Restoring...' : 'Upload & Restore ZIP'}</span>
+                    <input
+                      ref={zipRestoreInputRef}
+                      type="file"
+                      accept=".zip,application/zip"
+                      onChange={handleRestoreZipUpload}
+                      disabled={isRestoringBackup}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-2xs">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <span className="font-bold text-xs text-slate-800 uppercase tracking-wider">
+                    Available Server Snapshots ({backupsList.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={loadBackupsList}
+                    disabled={backupsLoading}
+                    className="text-[11px] font-bold text-[#04342c] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${backupsLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {backupsLoading && backupsList.length === 0 ? (
+                  <div className="p-8 text-center text-slate-400">Loading server snapshots...</div>
+                ) : backupsList.length === 0 ? (
+                  <div className="p-8 text-center text-slate-400 italic">
+                    No daily snapshots recorded yet. Click "Create Snapshot Now" above to create today's snapshot.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead className="bg-[#04342c] text-white text-[10.5px] uppercase tracking-wider">
+                        <tr>
+                          <th className="py-2.5 px-3">Snapshot Date</th>
+                          <th className="py-2.5 px-3">Included Files</th>
+                          <th className="py-2.5 px-3 text-right">Archive Size</th>
+                          <th className="py-2.5 px-3 text-right">Restore</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {backupsList.map(b => {
+                          const sizeKb = (b.totalBytes / 1024).toFixed(1);
+                          const isConfirming = confirmRestoreDate === b.date;
+                          return (
+                            <tr key={b.date} className="hover:bg-slate-50 transition-colors">
+                              <td className="py-2.5 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
+                                {b.date}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="flex flex-wrap gap-1">
+                                  {b.files.map(file => (
+                                    <span
+                                      key={file}
+                                      className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700"
+                                    >
+                                      {file}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                                {Number(sizeKb) >= 1024
+                                  ? `${(b.totalBytes / (1024 * 1024)).toFixed(2)} MB`
+                                  : `${sizeKb} KB`}
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                {isConfirming ? (
+                                  <div className="inline-flex items-center gap-1.5 bg-amber-50 border border-amber-300 rounded px-2 py-1">
+                                    <span className="text-[10.5px] font-bold text-amber-900">Restore {b.date}?</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRestoreSnapshotDate(b.date)}
+                                      disabled={isRestoringBackup}
+                                      className="px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-800 text-white font-bold text-[10.5px] cursor-pointer"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRestoreDate(null)}
+                                      className="px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-700 font-bold text-[10.5px] cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRestoreDate(b.date)}
+                                    disabled={isRestoringBackup}
+                                    className="px-3 py-1 rounded border border-slate-300 hover:border-[#04342c] hover:bg-emerald-50 text-slate-800 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3 h-3 text-[#04342c]" />
+                                    <span>Restore</span>
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 8. SECURITY & MUTATION AUDIT LOG */}
+          {activeSection === 'audit' && (
+            <div className="space-y-4">
+              <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50 flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 flex-1">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
+                      Entity Scope
+                    </label>
+                    <select
+                      value={auditEntityFilter}
+                      onChange={e => setAuditEntityFilter(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-semibold"
+                    >
+                      <option value="all">All Entities</option>
+                      <option value="auth">Authentication</option>
+                      <option value="delivery">Delivery Ledger</option>
+                      <option value="receive">Receive Ledger</option>
+                      <option value="settings">Settings & Branding</option>
+                      <option value="users">Users & RBAC</option>
+                      <option value="manpower">Manpower</option>
+                      <option value="backup">Backups & Restore</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
+                      From Date
+                    </label>
+                    <input
+                      type="date"
+                      value={auditStartDate}
+                      onChange={e => setAuditStartDate(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
+                      To Date
+                    </label>
+                    <input
+                      type="date"
+                      value={auditEndDate}
+                      onChange={e => setAuditEndDate(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
+                      Search Actor / Batch / Summary
+                    </label>
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={auditSearchQuery}
+                        onChange={e => setAuditSearchQuery(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') loadAuditEvents();
+                        }}
+                        placeholder="Search logs..."
+                        className="w-full pl-8 pr-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={loadAuditEvents}
+                    disabled={auditLoading}
+                    className="px-3.5 py-1.5 rounded bg-[#04342c] hover:bg-[#032620] text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
+                    <span>Apply & Refresh</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-2xs">
+                <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                  <span>Showing {auditEvents.length} recent audit events (newest first)</span>
+                </div>
+
+                {auditLoading && auditEvents.length === 0 ? (
+                  <div className="p-8 text-center text-slate-400">Loading audit log events...</div>
+                ) : auditEvents.length === 0 ? (
+                  <div className="p-8 text-center text-slate-400 italic">
+                    No audit events matched the selected filters.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead className="bg-[#04342c] text-white text-[10.5px] uppercase tracking-wider sticky top-0 z-10">
+                        <tr>
+                          <th className="py-2 px-3">Timestamp</th>
+                          <th className="py-2 px-3">Actor</th>
+                          <th className="py-2 px-3">Entity</th>
+                          <th className="py-2 px-3">Action</th>
+                          <th className="py-2 px-3">Summary</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {auditEvents.map(ev => (
+                          <tr key={ev.id} className="hover:bg-slate-50/90 transition-colors">
+                            <td className="py-2 px-3 font-mono text-[10.5px] text-slate-600 whitespace-nowrap">
+                              {ev.timestamp.replace('T', ' ').slice(0, 19)}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-900">@{ev.actor}</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase ${
+                                    ev.actorRole === 'admin'
+                                      ? 'bg-[#04342c] text-white'
+                                      : ev.actorRole === 'editor'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {ev.actorRole}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-semibold text-[10.5px] capitalize">
+                                {ev.entityType}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-mono text-[11px] font-semibold text-slate-800 whitespace-nowrap">
+                              {ev.action}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700">{ev.summary}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
